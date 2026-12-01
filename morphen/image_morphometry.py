@@ -2763,10 +2763,23 @@ def measures(imagename, residualname, z, mask_component=None, sigma_mask=6,
              crop=False, box_size=256,
              apply_mask=True, do_PLOT=False, SAVE=False, show_figure=True,
              mask=None,do_measurements='',compute_A=False,
-             add_save_name='',logger=None,verbose=0):
+             add_save_name='',logger=None,verbose=0,
+             petro_fallback=True, radii_err_floor=None):
     """
     Main function that perform other function calls responsible for
     all relevant calculations on the images.
+
+    petro_fallback : bool
+        When there is no Petrosian result (`do_petro=False`, or it failed),
+        the Petrosian-named columns `R50_pc`, `R50_asec`, `Rp_pc`, `Rp_asec`,
+        `area_beam_R50` and `area_beam_2Rp` are filled from the non-parametric
+        C50radii/C95radii and A50/A95 when True (default, original behaviour),
+        or set to NaN when False -- so a column never holds a different
+        quantity under the same name.
+    radii_err_floor : dict or None
+        Passed to `compute_image_properties` (default None: no effect). An
+        external 1-sigma error per fraction {20: px, 50: px, ...}; the radius
+        errors become max(growth-curve error, this).
     """
     cell_size = get_cell_size(imagename)
     """
@@ -2865,6 +2878,7 @@ def measures(imagename, residualname, z, mask_component=None, sigma_mask=6,
                                                         flux_units=flux_units,
                                                         flux_conversion_factor=flux_conversion_factor,
                                                         add_save_name=add_save_name,
+                                                        radii_err_floor=radii_err_floor,
                                                         SAVE=SAVE,logger=logger)
     # r_list, area_arr, area_beam, p, \
     #     flux_arr, results_final = do_petrofit(imagename, cell_size,
@@ -2879,51 +2893,69 @@ def measures(imagename, residualname, z, mask_component=None, sigma_mask=6,
     omask = omask2.copy()
     error_petro = False
     if do_petro == True:
-        # try:
-        if verbose >= 1:
+        # A Petrosian failure (e.g. compute_petrosian_properties raising on an
+        # empty/noise-only map, like the diffuse map of a compact-only fit)
+        # must not abort the whole measurement: several callers do not wrap
+        # measures() in try/except. Flag it and fall through to the
+        # error_petro path below instead.
+        try:
+            if verbose >= 1:
+                if logger is not None:
+                    logger.info(f"++>> Computing Petrosian properties.")
+                else:
+                    print('++>> Computing Petrosian properties.')
+            _residual_for_error = None
+            if use_residual_as_error and error_map is None and rms_map is None \
+                    and invvar_map is None and variance_map is None and weight_map is None:
+                if data_res is not None:
+                    _residual_for_error = data_res
+                elif residualname is not None:
+                    _residual_for_error = load_fits_data(residualname)
+
+            error_arr_input, _error_source = resolve_flux_error_map(
+                data_2D, error_map=error_map, rms_map=rms_map, invvar_map=invvar_map,
+                variance_map=variance_map, weight_map=weight_map,
+                residual_map=_residual_for_error, rms=None, verbose=(verbose > 0))
+
+            r_list, area_arr, area_beam, p, flux_arr, error_arr, results_final, cat, \
+                sorted_idx_list, segm, segm_deblend = \
+                compute_petrosian_properties(data_2D, imagename,
+                                                mask_component=mask_component,
+                                                global_mask=mask,
+                                                source_props=results_final,
+                                                apply_mask=False,
+                                                error=error_arr_input,
+                                                sigma_level=sigma_mask,
+                                                bkg_sub=bkg_sub, bkg_to_sub=bkg_to_sub,
+                                                vmin=vmin_factor, plot=do_PLOT,
+                                                deblend=deblend,
+                                                fwhm=fwhm, kernel_size=kernel_size,
+                                                show_figure=show_figure,
+                                                verbose = verbose,
+                                                add_save_name=add_save_name,
+                                                npixels=npixels,logger=logger)
+            error_petro = False
+        except Exception as e:
+            _msg = (f"-->> Petrosian failed for {os.path.basename(imagename)}"
+                    f"{add_save_name} ({type(e).__name__}); Petrosian "
+                    f"fields set to NaN, error_petro=True.")
             if logger is not None:
-                logger.info(f"++>> Computing Petrosian properties.")
+                logger.warning(_msg)
             else:
-                print('++>> Computing Petrosian properties.')
-        _residual_for_error = None
-        if use_residual_as_error and error_map is None and rms_map is None \
-                and invvar_map is None and variance_map is None and weight_map is None:
-            if data_res is not None:
-                _residual_for_error = data_res
-            elif residualname is not None:
-                _residual_for_error = load_fits_data(residualname)
-
-        error_arr_input, _error_source = resolve_flux_error_map(
-            data_2D, error_map=error_map, rms_map=rms_map, invvar_map=invvar_map,
-            variance_map=variance_map, weight_map=weight_map,
-            residual_map=_residual_for_error, rms=None, verbose=(verbose > 0))
-
-        r_list, area_arr, area_beam, p, flux_arr, error_arr, results_final, cat, \
-            sorted_idx_list, segm, segm_deblend = \
-            compute_petrosian_properties(data_2D, imagename,
-                                            mask_component=mask_component,
-                                            global_mask=mask,
-                                            source_props=results_final,
-                                            apply_mask=False,
-                                            error=error_arr_input,
-                                            sigma_level=sigma_mask,
-                                            bkg_sub=bkg_sub, bkg_to_sub=bkg_to_sub,
-                                            vmin=vmin_factor, plot=do_PLOT,
-                                            deblend=deblend,
-                                            fwhm=fwhm, kernel_size=kernel_size,
-                                            show_figure=show_figure,
-                                            verbose = verbose,
-                                            add_save_name=add_save_name,
-                                            npixels=npixels,logger=logger)
-        error_petro = False
-        # except Exception as e:
-        #     if logger is not None:
-        #         logger.warning(f"-->> ERROR when computing Petrosian properties. "
-        #                         f"Will flag error_petro as True.")
-        #     else:
-        #         print("-->> ERROR when computing Petrosian properties. Will "
-        #                 "flag error_petro as True.")
-        #     error_petro = True
+                print(_msg)
+            error_petro = True
+            # Same keys, in the same order, that compute_petrosian_properties
+            # writes on success, so the returned dict/CSV has the same columns
+            # either way (it may also have half-filled some before raising).
+            for _k in ('PA_s', 'q_s', 'area_s', 'Re_s', 'x0c_s', 'y0c_s',
+                       'R50', 'Snu', 'Rp', 'Rpidx', 'rlast', 'I50',
+                       'flux_rp', 'r_total_flux', 'total_flux_rp',
+                       'R20p', 'R50p', 'R80p', 'R90p', 'R95p', 'R99p',
+                       'C1p', 'C2p', 'R50_err', 'Rp_err', 'r_total_flux_err',
+                       'total_flux_rp_err', 'R20p_err', 'R50p_err', 'R80p_err',
+                       'R90p_err', 'R95p_err', 'R99p_err', 'C1p_err',
+                       'C2p_err'):
+                results_final[_k] = np.nan
     else:
         error_petro = True
 
@@ -2964,10 +2996,14 @@ def measures(imagename, residualname, z, mask_component=None, sigma_mask=6,
             r_list_arcsec = rpix * cell_size
             pix_to_pc = pixsize_to_pc(z=z, cell_size=cell_size)
             r_list_pc = rpix * pix_to_pc
-            results_final['Rp_pc'] = results_final['C95radii'] * pix_to_pc
-            results_final['R50_pc'] = results_final['C50radii'] * pix_to_pc
-            results_final['Rp_asec'] = results_final['C95radii'] * cell_size
-            results_final['R50_asec'] = results_final['C50radii'] * cell_size
+            if petro_fallback:
+                results_final['Rp_pc'] = results_final['C95radii'] * pix_to_pc
+                results_final['R50_pc'] = results_final['C50radii'] * pix_to_pc
+                results_final['Rp_asec'] = results_final['C95radii'] * cell_size
+                results_final['R50_asec'] = results_final['C50radii'] * cell_size
+            else:
+                for _k in ('Rp_pc', 'R50_pc', 'Rp_asec', 'R50_asec'):
+                    results_final[_k] = np.nan
 
 
     
@@ -3014,8 +3050,12 @@ def measures(imagename, residualname, z, mask_component=None, sigma_mask=6,
         results_final['area_beam_2Rp'] = area_beam[int(results_final['Rp'])]
         results_final['area_beam_R50'] = area_beam[int(results_final['R50'])]
     if error_petro == True:
-        results_final['area_beam_2Rp'] = results_final['A95']/BEAM_AREA
-        results_final['area_beam_R50'] = results_final['A50']/BEAM_AREA
+        if petro_fallback:
+            results_final['area_beam_2Rp'] = results_final['A95']/BEAM_AREA
+            results_final['area_beam_R50'] = results_final['A50']/BEAM_AREA
+        else:
+            results_final['area_beam_2Rp'] = np.nan
+            results_final['area_beam_R50'] = np.nan
 
     df = pd.DataFrame.from_dict(results_final, orient='index').T
     df.to_csv(imagename.replace('.fits', add_save_name + '_stats.csv'),
@@ -5107,6 +5147,7 @@ def compute_image_properties(img, residual,
                                  flux_conversion_factor=None,
                                  psf_fwhm_px=None,
                                  n_boot_shape=100,
+                                 radii_err_floor=None,
                                  ext='.jpg', logger=None, verbose=0):
     """
     Compute morpho-photometric properties of a radio (or optical) image.
@@ -5255,6 +5296,14 @@ def compute_image_properties(img, residual,
         Cxx_radii_major   semi-major axis, Cxx_radii / sqrt(q_eff)
         Cxx_radii_minor   semi-minor axis, Cxx_radii * sqrt(q_eff)
         (each with an `_err` key, propagating Cxx_radii_err and sigma_q_eff)
+
+        `radii_err_floor` (default None: no effect) is an optional dict
+        {20: s20, 50: s50, ..., 99: s99} of external 1-sigma radius errors in
+        pixels, e.g. the scatter of the radii of a fitted model under its
+        parameter covariance (`model_size_errors_from_covariance`). When given,
+        Cxx_radii_err = max(the growth-curve error, sxx), and everything derived
+        from it (npix, A, major/minor, C1/C2, theta) follows. The growth-curve
+        value is kept as `Cxx_radii_err_curve` and sxx as `Cxx_radii_err_fit`.
 
         q_eff is q_convex (or q_mom if the convex fit failed), clipped to
         [0.05, 1]; one value is used for every fraction.
@@ -5998,6 +6047,13 @@ def compute_image_properties(img, residual,
         _r_err_floor = max(0.5, min(0.5 * _res_pix, _res_pix / (2.0 * _snr_src)))
 
         r_err    = max(r_err, _sigma_R_grad, _r_err_floor)
+        if radii_err_floor is not None:
+            # External (fit-propagated) error; see the docstring.
+            _r_fit = float(radii_err_floor.get(tag, np.nan))
+            results[f'C{tag}radii_err_curve'] = r_err
+            results[f'C{tag}radii_err_fit'] = _r_fit
+            if np.isfinite(_r_fit):
+                r_err = max(r_err, _r_fit)
         npix_err = 2 * np.pi * r * r_err
         _C[tag] = (r, L_frac, npix, r_err, npix_err)
 
@@ -6462,6 +6518,18 @@ def compute_image_properties(img, residual,
         vmin_plot = vmin_factor * std
         if vmax is None:
             vmax = vmax_factor * np.nanmax(g)
+        # Plot-only: an empty/noise-only aperture (e.g. the diffuse map of a
+        # compact-only fit) can give vmax <= vmin_plot (or non-finite), and
+        # astropy then fails at draw time with "vmin must be less than or
+        # equal to vmax". Widen the display range; no measured value uses it.
+        if not (np.isfinite(vmin_plot) and np.isfinite(vmax) and vmax > vmin_plot):
+            _gmax_abs = np.nanmax(np.abs(g_original)) \
+                if np.any(np.isfinite(g_original)) else np.nan
+            if not np.isfinite(vmin_plot):
+                vmin_plot = 0.0
+            vmax = vmin_plot + max(abs(vmin_plot),
+                                   _gmax_abs if np.isfinite(_gmax_abs) else 0.0,
+                                   1e-30)
 
         # Offset coordinates centered on the image, matching eimshow's
         # "Offset [<units>]" axes -- extent must be passed consistently to
