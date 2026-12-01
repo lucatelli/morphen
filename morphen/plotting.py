@@ -1391,7 +1391,8 @@ def plot_decomp_results(imagename,compact,extended_model,data_2D_=None,
                         text_fontsize=11,
                         save_fits=None,
                         save_name=None,
-                        show_figure=True):
+                        show_figure=True,
+                        decomp_panels='data'):
     """
     Plot and quantify the compact/diffuse decomposition of a fitted source.
 
@@ -1484,12 +1485,34 @@ def plot_decomp_results(imagename,compact,extended_model,data_2D_=None,
         `<imagename>_ext_vs_comp<special_name>.jpg`.
     show_figure : bool, optional
         When False the figure is closed instead of being left open.
+    decomp_panels : {'data', 'nobkg', 'model'}, optional
+        What the three top maps show. Only the maps change: the slice panel,
+        the printed block, the returned dict and any saved FITS are identical
+        in every mode.
+
+        - 'data' (default, the original figure): Total = the data;
+          Compact = `compact`, which carries one copy of the fitted sky;
+          Diffuse = data - compact + bkg, i.e. data minus the sky-free compact
+          model, so it holds the sky and the fit residual.
+        - 'nobkg': the same three maps with the fitted sky removed exactly
+          once (data - bkg, compact - bkg, data - compact). The fit residual
+          is still in the Total and Diffuse maps.
+        - 'model': the fitted models only, without sky or residual
+          (compact + diffuse model, compact model, diffuse model). With a
+          single component there is no diffuse model, so the third map shows
+          data - compact (sky-free) instead.
+
+        Useful when the sky term is structured, e.g. a residual map with a
+        negative bowl, which otherwise dominates all three maps.
 
     Returns
     -------
     dict
         The legacy keys plus the `dec_*` keys described above.
     """
+    if decomp_panels not in ('data', 'nobkg', 'model'):
+        raise ValueError(f"decomp_panels must be 'data', 'nobkg' or 'model', "
+                         f"got {decomp_panels!r}")
 
     decomp_results = {}
     if rms is None:
@@ -1793,22 +1816,31 @@ def plot_decomp_results(imagename,compact,extended_model,data_2D_=None,
     # other two. Feed it the array whenever we have one.
     panel1_source = data_2D if data_2D_ is not None else imagename
 
-    ax1 = fig.add_subplot(gs_top[0, 0])
-    ax1 = eimshow(panel1_source,ax=ax1,fig=fig,rms=rms,plot_title='Total Emission',
-                 vmax_factor=vmax_factor,vmin_factor=vmin_factor)
-    ax1.axis('off')
+    # The three maps per `decomp_panels`; the sky-free arrays are the ones the
+    # dec_* block above already built, so the maps and the printed fluxes
+    # remove the sky in exactly the same way.
+    if decomp_panels == 'data':
+        panels = [(panel1_source, 'Total Emission'),
+                  (compact, 'Compact Emission'),
+                  (extended, 'Diffuse Emission')]
+    elif decomp_panels == 'nobkg':
+        panels = [(data_nb, 'Total Emission (no bkg)'),
+                  (compact_nb, 'Compact Model (no bkg)'),
+                  (data_nb - compact_nb, 'Diffuse Emission (no bkg)')]
+    else:  # 'model'
+        if has_ext:
+            third = (diffuse_model_nb, 'Diffuse Model (no bkg)')
+        else:
+            third = (data_nb - compact_nb, 'Data - Compact Model (no bkg)')
+        panels = [(compact_nb + diffuse_model_nb, 'Total Model (no bkg)'),
+                  (compact_nb, 'Compact Model (no bkg)'),
+                  third]
 
-    ax2 = fig.add_subplot(gs_top[0, 1])
-    ax2 = eimshow(compact,ax=ax2,fig=fig,rms=rms,
-                 plot_title='Compact Emission',
-                 vmax_factor=vmax_factor,vmin_factor=vmin_factor)
-    ax2.axis('off')
-
-    ax3 = fig.add_subplot(gs_top[0, 2])
-    ax3 = eimshow(extended,ax=ax3,fig=fig,rms=rms,
-                 plot_title='Diffuse Emission',vmax_factor=vmax_factor,
-                 vmin_factor=vmin_factor)
-    ax3.axis('off')
+    for _col, (_map, _title) in enumerate(panels):
+        _ax = fig.add_subplot(gs_top[0, _col])
+        _ax = eimshow(_map, ax=_ax, fig=fig, rms=rms, plot_title=_title,
+                      vmax_factor=vmax_factor, vmin_factor=vmin_factor)
+        _ax.axis('off')
 
     # ---- image slice -------------------------------------------------
     # The quadrature combination of the two collapsed profiles is kept as it
