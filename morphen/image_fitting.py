@@ -4386,6 +4386,88 @@ def _setup_jax_convolution(convolution_mode):
 # HELPER FUNCTIONS - Optimization
 # ============================================================================
 
+def _float32_safe_jacobian(mini, convolution_mode, logger=None):
+    """
+    Finite-difference Jacobian for float32 (JAX/GPU) residuals under lmfit >= 1.2.
+
+    Why this exists
+    ---------------
+    The GPU residual (`min_residual_2D_GPU`) is float32: JAX runs without x64.
+    `scipy.optimize.least_squares(jac='2-point')` sizes its finite-difference
+    step from the dtype of the residual (`scipy.optimize._numdiff._eps_for_method`):
+    sqrt(eps32) ~ 3.5e-4 * max(1, |x|) for float32, sqrt(eps64) ~ 1.5e-8 for float64.
+
+    - lmfit 1.1.0 handed the residual to scipy unchanged
+      (`np.asarray(out).ravel()`), so scipy saw float32 and used a step float32
+      can resolve.
+    - lmfit >= 1.2 casts every residual to float64 (`coerce_float64`), so scipy
+      uses the float64 step. That step is below float32 resolution, so the
+      model difference rounds to 0 or to noise. The Jacobian is then garbage:
+      TRF stops at the initial guess (`gtol`) or wanders, and the covariance
+      from `ret.jac` (every stderr) is NaN or meaningless.
+
+    This was the "newer lmfit breaks JAX fitting" problem behind the
+    `lmfit==1.1.0` pin. CPU fits (numpy float64) were never affected.
+
+    What it does
+    ------------
+    Returns a `jac` callable for `mini.minimize(method='least_squares', jac=...)`
+    that rebuilds exactly the 2-point Jacobian scipy computed under lmfit 1.1.0:
+    the absolute step `sqrt(eps32) * sign(x) * max(1, |x|)`, the same one-sided
+    bound handling, and f0 = the residual at x. It evaluates the residual through
+    lmfit's own `Minimizer.__residual` (parameter mapping, constraints, nan
+    policy) with `apply_bounds_transformation=False`, as lmfit's least_squares
+    does.
+
+    Both lmfit call conventions are handled:
+    - lmfit 1.1.0 passes a callable `jac` straight to scipy, which calls it
+      as `jac(x, apply_bounds_transformation=False)`;
+    - lmfit >= 1.2 wraps it in `Minimizer._jacobian`, which first sets the raw
+      values onto `result.params` and then calls `jac(params)`, with
+      grad_scale = 1 because least_squares uses no bounds transformation.
+
+    Returns None, meaning "keep lmfit's default 2-point jac", when the
+    residual is float64 (CPU mode), when lmfit does not coerce (<= 1.1, so
+    results stay bit-identical), or when the lmfit internals are missing.
+
+    Cost: one extra residual evaluation per Jacobian, because scipy does not
+    pass f0 to a callable jac. That is about 1/(n_free + 1) more calls.
+    """
+    if convolution_mode != 'GPU':
+        return None
+    if not hasattr(lmfit.minimizer, 'coerce_float64'):
+        return None   # lmfit <= 1.1: scipy already sees the float32 residual
+    resid = getattr(mini, '_Minimizer__residual', None)
+    if resid is None:
+        msg = ('lmfit internals changed (no Minimizer.__residual): GPU fits fall '
+               'back to the default float64-step Jacobian, which is unreliable '
+               'for float32 residuals.')
+        (logger.warning if logger is not None else print)(msg)
+        return None
+    from scipy.optimize._numdiff import approx_derivative
+    rstep = np.sqrt(np.finfo(np.float32).eps)
+
+    def fun(z):
+        return resid(z, False)
+
+    def jac(x_or_params, *args, **kwargs):
+        names = mini.result.var_names
+        pars = mini.result.params
+        if isinstance(x_or_params, lmfit.Parameters):
+            x = np.array([x_or_params[n].value for n in names], dtype=float)
+        else:
+            x = np.asarray(x_or_params, dtype=float)
+        lb = np.array([pars[n].min for n in names], dtype=float)
+        ub = np.array([pars[n].max for n in names], dtype=float)
+        sign = np.where(x >= 0, 1.0, -1.0)
+        h = rstep * sign * np.maximum(1.0, np.abs(x))
+        f0 = fun(x)
+        return approx_derivative(fun, x, method='2-point', abs_step=h, f0=f0,
+                                 bounds=(lb, ub))
+
+    return jac
+
+
 def _perform_optimization(mini, params, method1, method2, convolution_mode,
                           contrain_nelder, workers, max_nfev, tr_solver,
                           regularize, x_scale, f_scale, ftol, xtol, gtol,
@@ -4463,6 +4545,11 @@ def _perform_optimization(mini, params, method1, method2, convolution_mode,
     #     method2 = 'ampgo'#'least_squares'
     #     method2 = 'least_squares'
     result_extra = None
+    # float32 (GPU) residuals need a float32-sized finite-difference step under
+    # lmfit >= 1.2; None (= lmfit's default jac) otherwise. See
+    # `_float32_safe_jacobian`.
+    _jac = _float32_safe_jacobian(mini, convolution_mode)
+    _ls_jac = {} if _jac is None else {'jac': _jac}
 
     if method1 == 'nelder':
         # very robust, but takes time....
@@ -4494,7 +4581,7 @@ def _perform_optimization(mini, params, method1, method2, convolution_mode,
                                      tr_options={'regularize': regularize,
                                                  },
                                      ftol=ftol, xtol=xtol, gtol=gtol, verbose=verbose,
-                                     loss=loss)  # ,f_scale=0.5, max_nfev=5000, verbose=2)
+                                     loss=loss, **_ls_jac)
         else:
             result_1 = mini.minimize(method='least_squares',
                                      max_nfev=max_nfev, x_scale=x_scale, f_scale=f_scale,
@@ -4505,7 +4592,7 @@ def _perform_optimization(mini, params, method1, method2, convolution_mode,
                                                  #                                              'ftol':1e-14
                                                  },
                                      ftol=ftol, xtol=xtol, gtol=gtol, verbose=verbose,
-                                     loss=loss)  # ,f_scale=0.5, max_nfev=5000, verbose=2)
+                                     loss=loss, **_ls_jac)
 
     elif method1 == 'differential_evolution':
         # de is giving some issues, I do not know why.
@@ -4575,7 +4662,7 @@ def _perform_optimization(mini, params, method1, method2, convolution_mode,
                                            },
                                x_scale=x_scale, f_scale=f_scale,
                                ftol=ftol, xtol=xtol, gtol=gtol, verbose=verbose,
-                               loss=loss)  # ,f_scale=0.5, max_nfev=5000, verbose=2)
+                               loss=loss, **_ls_jac)
 
     elif method2 == 'differential_evolution':
         # result = mini.minimize(method='differential_evolution',
@@ -4980,7 +5067,10 @@ def fit_covariance_correlated(mini, result, mask_for_fit, shape, acf,
         (LMFIT's stderr there is an artefact of its bound transform);
       - preset:   a size or index (`_Rn`, `_n`) whose bound window is narrower
         than `preset_rel_span` of its value, e.g. the point-like preset Rn in
-        [0.98, 1] px. The value is then set by the prior, not by the data;
+        [0.98, 1] px. The value is then set by the prior, not by the data.
+        When such a preset Rn is <= 2 px, the component's shape parameters
+        (`_ell`, `_PA`, `_cg`) are held as preset too: a (sub)pixel source has
+        no measurable shape;
       - unconstrained: the data do not constrain it at all -- its error
         exceeds half its bound window (e.g. the PA of a circular component).
     The others' errors are conditional on these. That is why the white errors
@@ -5024,6 +5114,20 @@ def fit_covariance_correlated(mini, result, mask_for_fit, shape, acf,
         tol = bound_rel_tol * (span if fin else max(abs(v), 1.0))
         if (np.isfinite(lo) and v - lo <= tol) or (np.isfinite(hi) and hi - v <= tol):
             at_bound.append(n); held.append(n)
+    # A component whose size is preset to (sub)pixel scale -- the point-like
+    # preset, Rn in [0.98, 1] px -- has no measurable shape: its ell, PA and cg
+    # change the convolved model by far less than the noise and are degenerate
+    # with In. Whether they also happen to sit exactly on a bound depends on
+    # tiny numerical differences (they did on lmfit 1.1/JAX 0.9, not on
+    # lmfit 1.3/JAX 0.12), and when they do not, they inflate the In error
+    # ~60x. Hold them as preset too.
+    for n, v in zip(names, vals):
+        if n in preset and n.endswith('_Rn') and abs(v) <= 2.0:
+            pfx = n[:-len('_Rn')]
+            for s_ in ('_ell', '_PA', '_cg'):
+                m = pfx + s_
+                if m in names and m not in held:
+                    preset.append(m); held.append(m)
 
     J = np.zeros((r0.size, k))
     for j, n in enumerate(names):
@@ -10249,7 +10353,18 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
         compact_model = compact_model + model_dict['conv_bkg']
         compact_model_deconv = compact_model_deconv + model_dict['deconv_bkg']
         extended_data = load_fits_data(crop_image) - compact_model
-        
+        # The data-driven diffuse image: data minus the compact components ONLY.
+        # Every component image (and so `compact_model`) carries the full fitted
+        # sky s_a*bkg once, so adding `conv_bkg` back removes exactly the
+        # compact emission. What remains keeps the image's own noise and CLEAN
+        # residual exactly once, whatever `bkg_map` was (the residual itself, a
+        # source-extraction background, a shuffled residual) and whatever s_a
+        # converged to. It is the image written to `_extended.fits` below.
+        # (`data - compact_model + res_2D`, used before, equals this only when
+        # bkg is the residual and s_a = 1; otherwise the residual was counted
+        # (2 - s_a) times, or twice with a non-residual background.)
+        diffuse_data_img = extended_data + load_fits_data(bkg_conv)
+
         if ext_ids != []:
             pf.writeto(crop_image.replace('.fits', '') +
                     "_" + "dec_ext_model" + save_name_append + ".fits",
@@ -10553,7 +10668,8 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                              residualname=crop_residual, z=z,
                              sigma_mask=6.0,
                              last_level=1.5, vmin_factor=1.0,
-                             data_2D=(load_fits_data(crop_image) - compact_model + res_2D) * mask_region,
+                             # data - compact, residual kept once (see `diffuse_data_img`)
+                             data_2D=diffuse_data_img * mask_region,
                              dilation_size=None,
                              results_final={},
                              rms=rms_std_res,
@@ -10660,6 +10776,15 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
         `grow_region_masks`, the same non-overlapping growth
         `structural_morphology` uses, so region fluxes from the two paths are
         directly comparable.
+
+        `region_diffuse` of region r is the SAME image as the global
+        `diffuse_sum` conv row -- data minus ALL compact models -- measured
+        inside region r's aperture. Subtracting only region r's own compacts
+        left the beam wings of a neighbour's compact component in r's "diffuse"
+        emission. So with apertures that partition the reference mask
+        (`region_area_completeness` = 1, `region_overlap_fraction` = 0), the
+        region rows add up to `diffuse_sum`. `has_compact` still says whether
+        region r has a compact component of its own.
         """
         _freq_i = None
         try:
@@ -10775,30 +10900,22 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                                       and not np.isnan(_ref_flux) else np.nan)
             except:
                 _flux_completeness = np.nan
-            _bkg_conv_data = load_fits_data(bkg_conv)
+            # One diffuse image for every region: data minus ALL compact
+            # components, with the image's noise/residual kept exactly once
+            # (`diffuse_data_img`); each region then measures its own aperture
+            # of it. This is the image of the global `diffuse_sum` conv row. A
+            # region with no compact component of its own still loses the wings
+            # of its neighbours' compact components, which are not its diffuse
+            # emission. (Previously only region r's own compacts were
+            # subtracted, and a region without one used the raw data, so the
+            # region rows over-counted and did not add up to the total.)
+            _diffuse_all = diffuse_data_img * mask_region
             for _r in range(1, _n_regions + 1):
                 _mask_r = _final_masks[_r - 1]
                 _comps_r = [j for j in range(1, n_components + 1)
                             if _region_of[j] == _r]
                 _compact_r = [j for j in _comps_r if j in comp_ids]
-                if _compact_r:
-                    _model_r = 0
-                    for _j in _compact_r:
-                        _model_r = (_model_r + model_dict[f'model_c{_j}_conv']
-                                    - model_dict['conv_bkg'])
-                    _model_r = _model_r + model_dict['conv_bkg']
-                    # Same construction as the global diffuse measurement
-                    # above (data - compact + residual) * mask_region: the
-                    # residual goes back because subtracting a noiseless model
-                    # also removes noise that belongs to the data.
-                    _diffuse_r = ((load_fits_data(crop_image) - _model_r
-                                   + res_2D) * mask_region)
-                else:
-                    # Nothing compact was fitted here, so the whole region IS
-                    # diffuse -- and with nothing subtracted there is no removed
-                    # noise to add back. `region_diffuse` then equals
-                    # `region_data` exactly, which is the honest statement.
-                    _diffuse_r = load_fits_data(crop_image)
+                _diffuse_r = _diffuse_all
                 for _kind, _data_r in (('region_data',
                                         load_fits_data(crop_image)),
                                        ('region_diffuse', _diffuse_r)):
