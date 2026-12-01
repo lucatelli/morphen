@@ -1182,6 +1182,17 @@ def construct_model_parameters(n_components, params_values_init_IMFIT=None,
                                         R50_min = R50 * 0.5
                                         R50_max = R50 * 10.0
                                 Rn_init = R50
+                                # A numeric fix_min_value_Rn is an explicit floor
+                                # and wins over the rules above (bools are
+                                # switches and leave them alone).
+                                _floor_j = explicit_Rn_floor(fix_min_value_Rn_j)
+                                if _floor_j is not None:
+                                    if _floor_j >= R50_max:
+                                        raise ValueError(
+                                            f"fix_min_value_Rn={_floor_j} px for "
+                                            f"component {jj} is not below its Rn "
+                                            f"ceiling {R50_max:.3f} px.")
+                                    R50_min = _floor_j
 
                             """
                             Nest an added component against the one it was added
@@ -2045,33 +2056,60 @@ def effective_initial_Rn(R50, fix_max_value_Rn=False, fix_min_value_Rn=False):
         Measured (or seeded) half-light radius of the component, in pixels.
     fix_max_value_Rn : float or False
         The component's radius ceiling in pixels, or False for no cap.
-    fix_min_value_Rn : bool
-        Only meaningful for a delta-function cap: pin the lower bound just below
-        the ceiling instead of leaving the component free down to 0.5 px.
+    fix_min_value_Rn : bool or float
+        - True: only meaningful for a delta-function cap; pins the lower bound
+          just below the ceiling (0.98*cap) instead of leaving the component
+          free down to 0.5 px. This is what `point-like` does.
+        - a number (not a bool): an explicit floor in pixels, e.g. 0.2. Used
+          as-is, in either cap regime.
+        - False / None: the default floor (0.5 px).
 
     Returns
     -------
     (Rn_init, Rn_min) : tuple of float
-        `Rn_min` is None when there is no cap, since the lower bound is then set
-        by the Rn_min_factor / detected-vs-added rules instead.
+        `Rn_min` is None when there is no cap and no numeric floor, since the
+        lower bound is then set by the Rn_min_factor / detected-vs-added rules.
     """
+    _floor = explicit_Rn_floor(fix_min_value_Rn)
     _has_cap = fix_max_value_Rn is not False and fix_max_value_Rn is not None
     if not _has_cap:
-        return float(R50), None
+        return float(R50), _floor
     cap = float(fix_max_value_Rn)
+    if _floor is not None and _floor >= cap:
+        raise ValueError(
+            f"fix_min_value_Rn={_floor} px must be below fix_max_value_Rn={cap} px.")
     if cap <= 3.0:
         """
         A cap this small IS the initial guess: the component is being asked to be
         unresolved.
         """
-        Rn_min = cap * 0.98 if fix_min_value_Rn else 0.5
+        if _floor is not None:
+            Rn_min = _floor
+        else:
+            Rn_min = cap * 0.98 if fix_min_value_Rn else 0.5
         return cap * 0.99, Rn_min
     """
     A moderate cap (`compact`'s ~10 px bulge ceiling) is a ceiling, not a target.
     Starting at 0.99*cap would put every such component at the cap regardless of
     its measured size.
     """
-    return float(np.clip(R50, 0.5, cap)), 0.5
+    Rn_min = _floor if _floor is not None else 0.5
+    return float(np.clip(R50, Rn_min, cap)), Rn_min
+
+
+def explicit_Rn_floor(fix_min_value_Rn):
+    """
+    The floor in pixels when `fix_min_value_Rn` is a number, else None.
+
+    `fix_min_value_Rn` is historically a switch (True = pin Rn just below a
+    delta-function cap). A bool is a switch, never a value: `True` must not turn
+    into a 1 px floor, and a numeric 0.2 must not be read as `True`.
+    """
+    if fix_min_value_Rn is None or isinstance(fix_min_value_Rn, (bool, np.bool_)):
+        return None
+    if isinstance(fix_min_value_Rn, (int, float, np.integer, np.floating)):
+        return float(fix_min_value_Rn)
+    return None
 
 
 def _check_supported_models(component_types):
@@ -3389,9 +3427,34 @@ def psf_params(psf):
     return psffwhm
 
 
+def _native_byteorder(data):
+    """
+    Return `data` in native byte order. No copy, no dtype change if it already is.
+
+    FITS stores data big-endian, so `pf.getdata` hands back e.g. '>f8'. Current
+    JAX (checked on 0.11.2 and 0.12.1) rejects non-native byte order already in
+    `jnp.array`/`jnp.asarray` -- "Dtype >f8 is not a valid JAX array type" --
+    so a big-endian array cannot reach the GPU path at all. `load_fits_data`
+    normalises this, but `do_fit2D` reads its image/PSF/residual with raw
+    `pf.getdata` and takes user arrays as given.
+
+    The dtype width is kept (f4 stays f4), so precision and memory are
+    unchanged. Cost: one O(N) copy per array at fit setup, ~0.3 ms for a
+    1024^2 float64 image, and only when the input is big-endian; never inside
+    the fitting loop. Checked on the Mrk331 C-band MFS cutout (2 components):
+    CPU fit bit-identical and same runtime before/after (87.6 s vs 88.2 s).
+    Bool masks, scalars and None pass through untouched.
+    """
+    if isinstance(data, np.ndarray) and not data.dtype.isnative:
+        return data.astype(data.dtype.newbyteorder('='))
+    return data
+
+
 def _ensure_2D_image(data, name='array', logger=None):
     """
-    Drop degenerate leading axes from an image array, returning a 2-D array.
+    Drop degenerate leading axes from an image array, returning a 2-D array
+    in native byte order (see `_native_byteorder`: every array entering the
+    fit passes through here, so this is the one place to normalise it).
 
     Interferometric FITS products are routinely written with NAXIS=4, i.e.
     shape (1, 1, ny, nx), the two leading axes being the degenerate
@@ -3428,8 +3491,9 @@ def _ensure_2D_image(data, name='array', logger=None):
 
     ndim = np.ndim(data)
     if ndim <= 2:
-        # Scalars (flat-sky levels) and already-2D arrays pass through.
-        return data
+        # Scalars (flat-sky levels) and already-2D arrays pass through
+        # (byte order normalised, a no-op when already native).
+        return _native_byteorder(data)
 
     shape = np.shape(data)
     if not all(s == 1 for s in shape[:-2]):
@@ -3443,8 +3507,8 @@ def _ensure_2D_image(data, name='array', logger=None):
     # reshape (not squeeze) so that both numpy and jax arrays are handled and
     # a genuine (1, 1) image would not be collapsed away.
     if hasattr(data, 'reshape'):
-        return data.reshape(shape[-2:])
-    return np.asarray(data).reshape(shape[-2:])
+        return _native_byteorder(data.reshape(shape[-2:]))
+    return _native_byteorder(np.asarray(data).reshape(shape[-2:]))
 
 
 def _initialize_image_data(imagename, data_2D_, convolution_mode, logger=None):
@@ -3517,6 +3581,8 @@ def _initialize_psf_data(psf_name, convolution_mode, logger=None):
                 PSF_DATA_raw = PSF_DATA_raw[0][0]
         except:
             PSF_DATA_raw = load_fits_data(psf_name)
+        # The PSF is the one array that does not pass through _ensure_2D_image.
+        PSF_DATA_raw = _native_byteorder(PSF_DATA_raw)
 
         if convolution_mode == 'GPU':
             if logger is not None:
@@ -4018,6 +4084,8 @@ def _prepare_background_and_residual(residualname, residualdata_2D_, which_resid
     # array whose dtype is not in native byte order, and anything read straight
     # out of a FITS file is big-endian, so `bkg_map=<array from a FITS>` failed
     # with "Error interpreting argument to FlatSky as an abstract array".
+    # jnp.array does NOT fix the byte order (since jax 0.11 it rejects it too);
+    # that is done upstream by _ensure_2D_image -> _native_byteorder.
     # Placed before `background_dec` is copied off below, so the deconvolved
     # copy -- which goes into the same jitted FlatSky at `_compute_sky_totals`
     # -- is converted too.
@@ -4847,6 +4915,314 @@ def _save_fitting_outputs(imagename, model_dict, ncomponents, special_name,
 
 
 
+# ============================================================================
+# FIT UNCERTAINTIES UNDER CORRELATED NOISE
+# ============================================================================
+
+def _psf_fwhm_px(psf):
+    """Equivalent circular FWHM (px) of a PSF image: 2*sqrt(N(>= max/2)/pi)."""
+    p = np.asarray(psf, dtype=float)
+    return 2.0 * np.sqrt(np.sum(p >= 0.5 * np.nanmax(p)) / np.pi)
+
+
+def noise_acf_kernel(psf=None, residual=None, mode='beam'):
+    """
+    Noise autocorrelation kernel (peak 1) used by `fit_covariance_correlated`.
+
+    mode='beam'      the restoring beam (the PSF image normalised to peak 1):
+                     the ACF of beam-correlated noise.
+    mode='residual'  measured on the CLEAN residual with `empirical_acf`
+                     (radial_profiles.py), truncated at 3 beam FWHM. Captures
+                     the dirty-beam-filtered noise and low-level structure.
+    mode='white'     a delta: reproduces LMFIT's independent-pixel errors.
+    """
+    if mode == 'white' or (psf is None and mode == 'beam'):
+        return np.ones((1, 1))
+    if mode == 'beam':
+        k = np.asarray(psf, dtype=float)
+        return k / np.nanmax(k)
+    if mode == 'residual':
+        if residual is None:
+            raise ValueError("noise_acf='residual' needs a residual image.")
+        lag = 3.0 * _psf_fwhm_px(psf) if psf is not None else None
+        return empirical_acf(np.asarray(residual, dtype=float), max_lag_px=lag)
+    raise ValueError(f"noise_acf must be 'beam', 'residual' or 'white', got {mode!r}.")
+
+
+def fit_covariance_correlated(mini, result, mask_for_fit, shape, acf,
+                              scale_covar=True, bound_rel_tol=1e-3,
+                              preset_rel_span=0.05, logger=None):
+    """
+    Parameter covariance of a least-squares image fit under CORRELATED noise.
+
+    LMFIT's errors are cov = (J^T J)^-1 * chi2/(N-k): they assume every pixel
+    is an independent measurement. In a restored radio image the noise is
+    correlated over a beam (hundreds of pixels), so those errors are too small
+    by up to ~sqrt(beam area in px). For the (unweighted-by-C) least-squares
+    estimator the correct covariance is the sandwich
+
+        cov = sigma^2 (J^T J)^-1 J^T C J (J^T J)^-1,
+
+    C the noise correlation (`acf`, peak 1), sigma^2 = chi2/(N-k) as LMFIT
+    estimates it with scale_covar=True (1 with scale_covar=False, when the
+    residual is already in units of sigma). C J is each Jacobian column, put
+    back on the image grid, convolved with the ACF. Same construction as
+    `radial_shells.py` (`_RsFitCtx.corr_apply`). With acf = [[1]] this is
+    LMFIT's own covariance, which is the self-check.
+
+    The Jacobian is a central finite difference of `mini.userfcn` in the
+    external (physical) parameters, with step 0.2 x LMFIT's stderr (falling
+    back to 1e-3 relative): the GPU residual is float32, so steps much smaller
+    than the statistical error would be rounding noise.
+
+    Parameters that cannot be estimated are held fixed (error NaN):
+      - at_bound: within `bound_rel_tol` of the bound span from min or max
+        (LMFIT's stderr there is an artefact of its bound transform);
+      - preset:   a size or index (`_Rn`, `_n`) whose bound window is narrower
+        than `preset_rel_span` of its value, e.g. the point-like preset Rn in
+        [0.98, 1] px. The value is then set by the prior, not by the data;
+      - unconstrained: the data do not constrain it at all -- its error
+        exceeds half its bound window (e.g. the PA of a circular component).
+    The others' errors are conditional on these. That is why the white errors
+    recomputed here differ from LMFIT's whenever something is held (LMFIT
+    marginalises over at-bound parameters through its bound transform), and
+    the self-check `white_check` is only computed when nothing is held.
+
+    Returns a dict: names, value, stderr_white, stderr_corr, corr_scale (error
+    ratio corrected/white), cov (k x k, NaN rows for held parameters),
+    at_bound, preset, n_pix, n_eff (= N / sum ACF^2), acf_area, sigma2,
+    white_check (max |1 - white_from_this/LMFIT|, NaN if LMFIT had no errors).
+    """
+    params = result.params
+    names = list(result.var_names)
+    k = len(names)
+    vals = np.array([params[n].value for n in names], dtype=float)
+
+    def _resid(p):
+        r = mini.userfcn(p, *(mini.userargs or ()), **(mini.userkws or {}))
+        return np.asarray(r, dtype=float).ravel()
+
+    p0 = params.copy()
+    r0 = _resid(p0)
+    ny, nx = shape
+    if r0.size == ny * nx:
+        sel2d = np.ones(shape, dtype=bool)
+    else:
+        sel2d = np.asarray(mask_for_fit, dtype=bool).reshape(shape)
+        if int(sel2d.sum()) != r0.size:
+            raise ValueError('residual length does not match the fit mask')
+    ok = np.isfinite(r0)
+
+    held, at_bound, preset = [], [], []
+    for n, v in zip(names, vals):
+        lo, hi = params[n].min, params[n].max
+        fin = np.isfinite(lo) and np.isfinite(hi)
+        span = (hi - lo) if fin else np.inf
+        if (fin and n.endswith(('_Rn', '_n'))
+                and span <= preset_rel_span * max(abs(v), 1e-30)):
+            preset.append(n); held.append(n); continue
+        tol = bound_rel_tol * (span if fin else max(abs(v), 1.0))
+        if (np.isfinite(lo) and v - lo <= tol) or (np.isfinite(hi) and hi - v <= tol):
+            at_bound.append(n); held.append(n)
+
+    J = np.zeros((r0.size, k))
+    for j, n in enumerate(names):
+        if n in held:
+            continue
+        se = params[n].stderr
+        h = 0.2 * se if (se is not None and np.isfinite(se) and se > 0) \
+            else 1e-3 * max(abs(vals[j]), 1e-12)
+        lo, hi = params[n].min, params[n].max
+        up_ok = (not np.isfinite(hi)) or (vals[j] + h <= hi)
+        dn_ok = (not np.isfinite(lo)) or (vals[j] - h >= lo)
+        pu = params.copy(); pd_ = params.copy()
+        if up_ok and dn_ok:
+            pu[n].value = vals[j] + h; pd_[n].value = vals[j] - h
+            J[:, j] = (_resid(pu) - _resid(pd_)) / (2 * h)
+        elif up_ok:
+            pu[n].value = vals[j] + h
+            J[:, j] = (_resid(pu) - r0) / h
+        else:
+            pd_[n].value = vals[j] - h
+            J[:, j] = (r0 - _resid(pd_)) / h
+    J[~ok, :] = 0.0
+    acf = np.asarray(acf, dtype=float)
+    im = np.zeros(shape)
+
+    def _corr_apply(jcols):
+        if acf.size == 1:
+            return jcols * float(acf.ravel()[0])
+        out_ = np.empty_like(jcols)
+        for j in range(jcols.shape[1]):
+            im[:] = 0.0
+            im[sel2d] = jcols[:, j]
+            out_[:, j] = scipy.signal.fftconvolve(im, acf, mode='same')[sel2d]
+        out_[~ok, :] = 0.0
+        return out_
+
+    n_pix = int(ok.sum())
+    chi2 = float(np.sum(r0[ok] ** 2))
+    unconstrained = []
+    for _it in range(len(names) + 1):
+        free = np.array([n not in held for n in names])
+        jf = J[:, free]
+        kf = int(free.sum())
+        sigma2 = chi2 / max(n_pix - kf, 1) if scale_covar else 1.0
+        ainv = np.linalg.pinv(jf.T @ jf)
+        cw = sigma2 * ainv
+        ew = np.sqrt(np.clip(np.diag(cw), 0, None))
+        newly = []
+        for j_, n in zip(np.flatnonzero(free), np.asarray(names)[free]):
+            lo, hi = params[n].min, params[n].max
+            if np.isfinite(lo) and np.isfinite(hi):
+                e_ = ew[list(np.flatnonzero(free)).index(j_)]
+                if not np.isfinite(e_) or e_ > 0.5 * (hi - lo):
+                    newly.append(n)
+        if not newly:
+            break
+        unconstrained += newly
+        held += newly
+    cj = _corr_apply(jf)
+    cov = np.full((k, k), np.nan)
+    cf = sigma2 * (ainv @ (jf.T @ cj) @ ainv)
+    cov[np.ix_(free, free)] = cf
+    err_c = np.full(k, np.nan); err_w = np.full(k, np.nan)
+    err_c[free] = np.sqrt(np.clip(np.diag(cf), 0, None))
+    err_w[free] = np.sqrt(np.clip(np.diag(cw), 0, None))
+
+    lm = np.array([params[n].stderr if params[n].stderr is not None else np.nan
+                   for n in names], dtype=float)
+    white_check = np.nan
+    if not held:
+        _chk = np.abs(1.0 - err_w[free] / lm[free])
+        if np.any(np.isfinite(_chk)):
+            white_check = float(np.nanmax(_chk))
+    acf2 = float(np.sum(acf ** 2))
+    out = dict(names=names, value=vals, stderr_white=lm, stderr_corr=err_c,
+               stderr_white_recomputed=err_w,
+               corr_scale=err_c / np.where(err_w > 0, err_w, np.nan),
+               cov=cov, at_bound=at_bound, preset=preset,
+               unconstrained=unconstrained, n_pix=n_pix,
+               n_eff=n_pix / acf2, acf_area=float(np.sum(acf)), sigma2=sigma2,
+               white_check=white_check)
+    if logger is not None:
+        _chk_txt = ('' if not np.isfinite(white_check) else
+                    f"; white-error self-check {white_check:.2%}")
+        logger.info(f" ==> Correlated-noise fit errors: N_pix={n_pix}, "
+                    f"N_eff={out['n_eff']:.1f}, sum(ACF)={out['acf_area']:.1f} px; "
+                    f"median error inflation x{np.nanmedian(out['corr_scale']):.1f}"
+                    f"{_chk_txt}.")
+        if held:
+            logger.warning(f" !!==> held fixed (no error): at bound {at_bound}, "
+                           f"preset {preset}, unconstrained {unconstrained}.")
+    return out
+
+
+def _sersic_component_image(params, i, xy, psf=None, convolution_mode='GPU'):
+    """Sersic component `i` (deconvolved, or convolved with `psf`), no sky."""
+    a = [params[f'f{i}_{p}'].value for p in
+         ('x0', 'y0', 'PA', 'ell', 'n', 'In', 'Rn', 'cg')]
+    if psf is not None:
+        # native-endian float64: JAX rejects the big-endian arrays FITS returns
+        psf = np.asarray(psf, dtype=float)
+    if convolution_mode == 'GPU':
+        m = sersic2D_GPU(xy, *a)
+        if psf is not None:
+            m = _fftconvolve_jax(m, jnp.asarray(psf))
+        return np.asarray(m, dtype=float)
+    m = sersic2D(xy, *a)
+    if psf is not None:
+        m = scipy.signal.fftconvolve(m, psf, 'same')
+    return np.asarray(m, dtype=float)
+
+
+def _fast_fraction_radii(img, sel, floor, fracs):
+    """
+    Isophotal growth-curve radii, the definition of `compute_image_properties`:
+    r_f = sqrt(N_f / pi), N_f the number of the brightest pixels (in `sel`,
+    above `floor`) holding a fraction f of their summed flux.
+    """
+    v = np.asarray(img, dtype=float)[sel]
+    v = v[np.isfinite(v) & (v >= floor)]
+    if v.size < 2:
+        return np.full(len(fracs), np.nan)
+    v = np.sort(v)[::-1]
+    c = np.cumsum(v)
+    c = c / c[-1]
+    n = np.interp(fracs, c, np.arange(1, v.size + 1))
+    return np.sqrt(n / np.pi)
+
+
+def model_size_errors_from_covariance(result, errinfo, model_files, which_model,
+                                      psf_name, rms, mask_region=None,
+                                      sigma_mask=5.0, iterations=2,
+                                      last_level=1.5, n_draws=200, seed=0,
+                                      convolution_mode='GPU', logger=None):
+    """
+    Propagate the fit covariance into the growth-curve sizes of each fitted
+    model-component image (the R50_d / R95_d of `decompose_emission`).
+
+    Draws `n_draws` parameter vectors from `errinfo['cov']` (from
+    `fit_covariance_correlated`; held parameters stay at their values, draws
+    are clipped to the bounds), rebuilds each component image -- the saved
+    component FITS (which carries its share of s_a*bkg) plus the change of its
+    Sersic -- and measures R20..R99 with the same definition, aperture
+    (`model_component_mask`) and floor (`last_level * rms`) that
+    `compute_model_properties` uses. Any estimator bias cancels in the scatter.
+
+    Returns {component index (1-based): {20: sigma_px, ..., 99: sigma_px}},
+    sigma = half the 16-84 percentile range of the draws.
+    """
+    fracs = np.array([0.20, 0.50, 0.80, 0.90, 0.95, 0.99])
+    tags = [20, 50, 80, 90, 95, 99]
+    names = errinfo['names']
+    cov = np.asarray(errinfo['cov'], dtype=float)
+    free = np.isfinite(np.diag(cov))
+    if not np.any(free):
+        return {}
+    mu = np.asarray(errinfo['value'], dtype=float)[free]
+    cf = cov[np.ix_(free, free)]
+    fnames = [n for n, f in zip(names, free) if f]
+    rng = np.random.default_rng(seed)
+    draws = rng.multivariate_normal(mu, cf, size=n_draws, method='eigh')
+    lo = np.array([result.params[n].min for n in fnames], dtype=float)
+    hi = np.array([result.params[n].max for n in fnames], dtype=float)
+    draws = np.clip(draws, lo, hi)
+
+    psf = None
+    if which_model == 'conv':
+        _, _, psf = _initialize_psf_data(psf_name, 'CPU')
+    dil = model_component_dilation_size(model_files, which_model)
+    floor = last_level * rms
+    out = {}
+    for i, fname in enumerate(model_files, start=1):
+        if f'f{i}_Rn' not in result.params:
+            continue
+        base = load_fits_data(fname)
+        xy = np.meshgrid(np.arange(base.shape[1]), np.arange(base.shape[0]))
+        sel = np.asarray(model_component_mask(fname, rms=rms, mask_region=mask_region,
+                                              sigma_mask=sigma_mask, dilation_size=dil,
+                                              iterations=iterations, PLOT=False), dtype=bool)
+        if mask_region is not None:
+            sel = sel & np.asarray(mask_region, dtype=bool)
+        s_best = _sersic_component_image(result.params, i, xy, psf, convolution_mode)
+        rest = base - s_best
+        p = result.params.copy()
+        radii = np.full((n_draws, len(fracs)), np.nan)
+        for d in range(n_draws):
+            for n, v in zip(fnames, draws[d]):
+                p[n].value = float(v)
+            img = rest + _sersic_component_image(p, i, xy, psf, convolution_mode)
+            radii[d] = _fast_fraction_radii(img, sel, floor, fracs)
+        q16, q84 = np.nanpercentile(radii, [16, 84], axis=0)
+        out[i] = {t: float(0.5 * (b - a)) for t, a, b in zip(tags, q16, q84)}
+        if logger is not None:
+            logger.info(f" ==> fit-propagated size errors, {which_model} component {i}: "
+                        f"sigma(R50)={out[i][50]:.2f} px, sigma(R95)={out[i][95]:.2f} px "
+                        f"({n_draws} draws).")
+    return out
+
+
 def do_fit2D(imagename, params_values_init_IMFIT=None, ncomponents=None,
              init_constraints=None, data_2D_=None, residualdata_2D_=None,
              residualname=None, which_residual='shuffled', observation_type='radio',
@@ -4882,7 +5258,8 @@ def do_fit2D(imagename, params_values_init_IMFIT=None, ncomponents=None,
              maxiter=30000, maxfev=30000, xatol=1e-12,
              fatol=1e-12, return_all=True, disp=True,
              de_options=None, parameters_mini_init=None,
-             save_name_append='', logger=None):
+             save_name_append='', logger=None,
+             fit_errors='white', noise_acf='beam'):
     """
     Perform a Robust and Fast Multi-Sersic Decomposition with GPU acceleration.
     tr_solver:
@@ -5040,6 +5417,19 @@ def do_fit2D(imagename, params_values_init_IMFIT=None, ncomponents=None,
         If Npsf=0 (default), entire image is fitted.
         If Npsf=2, central region with radius = 2*PSF_FWHM is excluded.
         Only applied when psf_name is provided.
+
+    fit_errors : {'white', 'correlated'}
+        'white' (default here, the historical behaviour): LMFIT's parameter
+        errors, which treat every pixel as independent. 'correlated': replace
+        them with the sandwich covariance under the noise ACF
+        (`fit_covariance_correlated`), which is what a restored radio image
+        needs -- its noise is correlated over a beam. Parameters at a bound or
+        in a preset window get stderr = NaN. The full record (white errors,
+        inflation factors, covariance, held parameters) is attached as
+        `result.errors_corr`; with 'white' it is None.
+    noise_acf : {'beam', 'residual', 'white'}
+        Noise ACF for fit_errors='correlated': the PSF/restoring beam
+        (default), the ACF measured on the residual image, or a delta.
 
     returns
     -------
@@ -5514,6 +5904,35 @@ def do_fit2D(imagename, params_values_init_IMFIT=None, ncomponents=None,
     )
 
     params = result.params
+
+    # Parameter errors under correlated noise (see `fit_covariance_correlated`).
+    if fit_errors not in ('white', 'correlated'):
+        raise ValueError(f"fit_errors must be 'white' or 'correlated', got {fit_errors!r}.")
+    result.errors_corr = None
+    if fit_errors == 'correlated':
+        try:
+            _res_for_acf = None
+            if noise_acf == 'residual':
+                _res_for_acf = (load_fits_data(residualname) if residualname is not None
+                                else residualdata_2D_)
+            _acf = noise_acf_kernel(PSF_DATA_raw if PSF_CONV else None,
+                                    _res_for_acf, noise_acf)
+            _einfo = fit_covariance_correlated(mini, result, mask_for_fit,
+                                               _data_2D.shape, _acf,
+                                               scale_covar=scale_covar,
+                                               logger=logger)
+            _einfo['noise_acf'] = noise_acf
+            result.errors_corr = _einfo
+            for _j, _n in enumerate(_einfo['names']):
+                result.params[_n].stderr = float(_einfo['stderr_corr'][_j])
+        except Exception as e:
+            _msg = (f" !!++==> fit_errors='correlated' failed ({type(e).__name__}: {e}); "
+                    f"keeping LMFIT's independent-pixel errors.")
+            if logger is not None:
+                logger.warning(_msg)
+            else:
+                print(_msg)
+            result.errors_corr = None
 
     # A background amplitude sitting on its bound means the fit wanted a larger
     # correction than it was allowed, so the sky is still wrong and everything
@@ -9407,7 +9826,12 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                       parameters_mini_init = None,
                       self_bkg=False, bkg_map=None, rms_map=None, use_weights=False,
                       is_bkg_map_conv=False,
-                      verbose=0):
+                      verbose=0,
+                      decomp_panels='data',
+                      do_petro=True,
+                      fit_errors='correlated',
+                      noise_acf='beam',
+                      n_size_draws=200):
     """
     Support function to run the image fitting to a image or to a list of images.
 
@@ -9439,6 +9863,39 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
     region row say how much of the reference aperture the union actually covered.
     Pass False to recover the older fixed one-step growth.
 
+    `decomp_panels` ('data' | 'nobkg' | 'model') is passed to
+    `plot_decomp_results` and only changes what its three maps show; see there.
+
+    Petrosian properties
+    --------------------
+    `do_petro` (default True, the original behaviour) controls the Petrosian
+    measurements (R50, Rp, R20p..R99p, C1p, C2p, I50, total_flux_rp, ...) made
+    on the data, the component models, the compact/diffuse sums and the
+    per-region maps after the fit. They are extra output columns only, with one
+    exception: the automatic compact/diffuse classification
+    (`evaluate_compactness`) uses the Petrosian I50, so `do_petro=False`
+    requires `comp_ids`. With `do_petro=False` the Petrosian-named size columns
+    (R50_pc/asec, Rp_pc/asec, area_beam_R50/2Rp) are NaN rather than filled
+    from the non-parametric radii (see `measures(petro_fallback=)`). The fit,
+    fluxes, C*radii and the decomposition numbers do not depend on it. The
+    Petrosian step of source extraction (`prepare_fit`, initial guesses) is
+    separate and always runs.
+
+    Fit uncertainties
+    -----------------
+    `fit_errors='correlated'` (default) replaces LMFIT's parameter errors --
+    which treat every pixel as independent, and so are too small by up to
+    ~sqrt(beam area in px) on a restored image -- with the sandwich covariance
+    under the noise ACF (`noise_acf`: 'beam' default, or 'residual'); see
+    `fit_covariance_correlated`. Parameters at a bound or in a preset window
+    (the point-like Rn in [0.98, 1] px) get NaN errors. The covariance is then
+    propagated into the growth-curve sizes of every model-component image
+    (`model_size_errors_from_covariance`, `n_size_draws` draws), and each
+    C*radii_err becomes max(growth-curve error, fit-propagated error); the two
+    are kept as C*radii_err_curve / C*radii_err_fit. The parameter table gets
+    `<param>_err_white` (LMFIT's value) next to `<param>_err`.
+    `fit_errors='white'` reproduces the previous results exactly.
+
     Returns
     -------
     A tuple whose last element is the long-format `decomp_table`; see
@@ -9469,6 +9926,10 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                                             # of each deconvolved component.
     list_individual_conv_props = []         # store the morphological properties
                                             # of each convolved component.
+    if not do_petro and not comp_ids:
+        raise ValueError(
+            "do_petro=False needs comp_ids: the automatic compact/diffuse "
+            "classification (evaluate_compactness) uses the Petrosian I50.")
     decomp_rows_all = []                    # long-format rows, one per measured
                                             # entity (see `decomp_rows`), so the
                                             # six wide frames below can be
@@ -9559,7 +10020,7 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                      iterations = 2,
                      mask=mask_region,
                      do_PLOT=do_PLOT, SAVE=SAVE,
-                     do_petro = True,
+                     do_petro=do_petro, petro_fallback=do_petro,
                      show_figure=show_figure,
                      do_measurements='partial',
                      add_save_name='_data',
@@ -9615,7 +10076,8 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                             loss=loss, tr_solver=tr_solver,
                             init_params=init_params, final_params=final_params,
                             parameters_mini_init = parameters_mini_init,
-                            save_name_append=save_name_append,logger=logger,verbose=verbose)
+                            save_name_append=save_name_append,logger=logger,verbose=verbose,
+                            fit_errors=fit_errors, noise_acf=noise_acf)
 
         # This block was disabled because it passed `crop_image`, a filename,
         # where fit2D_norm_metric needs an array -- so the radio path had no
@@ -9645,6 +10107,27 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
         #                                               iterations=10)
         # print(image_results_deconv)
         # print(image_results_deconv[:-1])
+        # Fit covariance -> growth-curve sizes of each model component image.
+        _rfloor_deconv = _rfloor_conv = None
+        _einfo = getattr(result_mini, 'errors_corr', None)
+        if fit_errors == 'correlated' and _einfo is not None:
+            try:
+                _rfloor_deconv = model_size_errors_from_covariance(
+                    result_mini, _einfo, image_results_deconv[:-1], 'deconv',
+                    psf_name, rms_std_res, mask_region=mask_region,
+                    n_draws=n_size_draws, convolution_mode=convolution_mode,
+                    logger=logger)
+                _rfloor_conv = model_size_errors_from_covariance(
+                    result_mini, _einfo, image_results_conv[:-2], 'conv',
+                    psf_name, rms_std_res, mask_region=mask_region,
+                    n_draws=n_size_draws, convolution_mode=convolution_mode,
+                    logger=logger)
+            except Exception as e:
+                print(f'  !!>> Could not propagate the fit covariance into the '
+                      f'model sizes ({type(e).__name__}: {e}); size errors are '
+                      f'the growth-curve ones.')
+                _rfloor_deconv = _rfloor_conv = None
+
         rms_bkg_deconv = mad_std(load_fits_data(bkg_deconv))
         deconv_model_properties = compute_model_properties(model_list=image_results_deconv[:-1],
                                                            which_model='deconv',
@@ -9652,7 +10135,10 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                                                            rms=rms_std_res,
                                                            z = z,
                                                            mask_region = mask_region,
-                                                           verbose=verbose
+                                                           verbose=verbose,
+                                                           do_petro=do_petro,
+                                                           petro_fallback=do_petro,
+                                                           radii_err_floor=_rfloor_deconv
                                                            )
         rms_bkg_conv = mad_std(load_fits_data(bkg_conv))
         conv_model_properties = compute_model_properties(model_list=image_results_conv[:-2],
@@ -9661,19 +10147,27 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                                                          rms=rms_std_res,
                                                          z = z,
                                                          mask_region = mask_region,
-                                                         verbose=verbose
+                                                         verbose=verbose,
+                                                         do_petro=do_petro,
+                                                         petro_fallback=do_petro,
+                                                         radii_err_floor=_rfloor_conv
                                                          )
         list_individual_deconv_props.append(deconv_model_properties)
         list_individual_conv_props.append(conv_model_properties)
 
         deconv_props = pd.DataFrame(deconv_model_properties).T
         conv_props = pd.DataFrame(conv_model_properties).T
-        try:
-            class_results = evaluate_compactness(deconv_props, conv_props)
-        except:
-            #NEED-A-FIX
+        if not do_petro:
+            # The classifier needs the Petrosian I50; comp_ids were given
+            # (checked above), so it would not be used anyway.
             class_results = {}
-            pass
+        else:
+            try:
+                class_results = evaluate_compactness(deconv_props, conv_props)
+            except:
+                #NEED-A-FIX
+                class_results = {}
+                pass
         # for l in class_results.keys():
         #     ID = 1
         #     deconv_props.loc[l, 'comp_ID'] = ID
@@ -9821,7 +10315,14 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                                                 ext_ids=ext_ids,
                                                 model_total=model_dict['model_total_conv'],
                                                 zeta_norm=model_dict.get('zeta_norm'),
-                                                special_name=special_name)
+                                                special_name=special_name,
+                                                decomp_panels=decomp_panels,
+                                                # Files are always saved; only
+                                                # display (verbose>=1). Not shown
+                                                # -> the figure is closed, so
+                                                # multi-image loops don't pile
+                                                # up open figures.
+                                                show_figure=show_figure)
         
         decomp_results['compact_model_image'] = compact_file_name
         decomp_results['extended_model_image'] = exteded_file_name
@@ -9832,10 +10333,12 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                             bkg_image = load_fits_data(bkg_conv),
                             crop=False, box_size=200,
                             mask=mask_region,
-                            vmax_factor=0.3, vmin_factor=1.0)
+                            vmax_factor=0.3, vmin_factor=1.0,
+                            show_figure=show_figure)  # saved always; shown if verbose>=1
         # plt.xlim(0,3)
         plot_slices(load_fits_data(crop_image), load_fits_data(crop_residual), model_dict,
-                    image_results_conv[-2], sources_photometries)
+                    image_results_conv[-2], sources_photometries,
+                    show_figure=show_figure)  # saved always; shown if verbose>=1
         
         parameter_results = result_mini.params.valuesdict().copy()
 
@@ -9844,6 +10347,15 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                 parameter_results[param+'_err'] = result_mini.params[param].stderr
         except:
             pass
+        if _einfo is not None:
+            # LMFIT's independent-pixel errors, kept next to the corrected ones.
+            for _j, _n in enumerate(_einfo['names']):
+                parameter_results[_n + '_err_white'] = _einfo['stderr_white'][_j]
+            parameter_results['fit_errors'] = 'correlated'
+            parameter_results['fit_noise_acf'] = _einfo.get('noise_acf')
+            parameter_results['fit_n_eff'] = _einfo['n_eff']
+            parameter_results['fit_params_held'] = ','.join(
+                _einfo['at_bound'] + _einfo['preset'] + _einfo.get('unconstrained', []))
 
         
         parameter_results['#imagename'] = os.path.basename(crop_image)
@@ -9910,7 +10422,7 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                      rms=rms_model,
                     #  rms=rms_compact_conv,
                      apply_mask=False, do_PLOT=do_PLOT, SAVE=SAVE,
-                     do_petro = True,
+                     do_petro=do_petro, petro_fallback=do_petro,
                      show_figure=show_figure,
                      mask_component=mask_region_conv_comp,
                      mask=mask_region, do_measurements='partial',
@@ -9959,7 +10471,7 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                          rms=rms_model,
                         #  rms=rms_compact_deconv,
                          apply_mask=False, do_PLOT=do_PLOT, SAVE=SAVE,
-                         do_petro = True,
+                         do_petro=do_petro, petro_fallback=do_petro,
                          show_figure=show_figure,
                          mask_component=mask_region_deconv_comp,
                          mask=mask_region, do_measurements='partial',
@@ -9987,7 +10499,7 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                              results_final={},
                              rms=rms_std_res,
                              apply_mask=False, do_PLOT=do_PLOT, SAVE=SAVE,
-                             do_petro=False,
+                             do_petro=False, petro_fallback=do_petro,
                              show_figure=show_figure,
                              # mask_component=mask_region_deconv_comp,
                              mask=mask, do_measurements='partial',
@@ -10046,7 +10558,7 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                              results_final={},
                              rms=rms_std_res,
                              apply_mask=False, do_PLOT=do_PLOT, SAVE=SAVE,
-                             do_petro=True,
+                             do_petro=do_petro, petro_fallback=do_petro,
                              show_figure=show_figure,
                             #  mask_component=mask_region_deconv_comp,
                              mask=mask_region, do_measurements='partial',
@@ -10094,6 +10606,13 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                                 PLOT=PLOT,
                                 special_name=' extended deconv ')#*mask_region_i
 
+            # Same fallback as for the conv compact mask above: an extended
+            # model with nothing above 5*rms (e.g. a compact-only fit) gives
+            # an empty mask, and measuring inside an empty mask_component
+            # fails, so measure over the source region instead.
+            if np.nansum(mask_region_deconv_ext) == 0 and mask_region is not None:
+                mask_region_deconv_ext = mask_region
+
             # if np.sum(mask * mask_region_deconv_ext) < np.sum(mask_region_deconv_ext):
             #     _mask = mask_dilated_new * mask_region_deconv_ext
             # else:
@@ -10112,7 +10631,7 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                              rms=rms_model,
                             #  rms=rms_ext_deconv,
                              apply_mask=False, do_PLOT=do_PLOT, SAVE=SAVE,
-                             do_petro=True,
+                             do_petro=do_petro, petro_fallback=do_petro,
                              show_figure=show_figure,
                              mask_component=mask_region_deconv_ext,
                              mask=mask_region, do_measurements='partial',
@@ -10290,7 +10809,8 @@ def run_image_fitting(imagelist, residuallist, sources_photometries,
                             vmin_factor=1.0, data_2D=_data_r,
                             dilation_size=None, results_final={},
                             rms=rms_std_res, apply_mask=False,
-                            do_PLOT=do_PLOT, SAVE=SAVE, do_petro=True,
+                            do_PLOT=do_PLOT, SAVE=SAVE, do_petro=do_petro,
+                            petro_fallback=do_petro,
                             show_figure=show_figure,
                             mask_component=_mask_r, mask=mask_region,
                             do_measurements='partial',
