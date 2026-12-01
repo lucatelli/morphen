@@ -1139,7 +1139,8 @@ _TB_GAUSS_MJY_GHZ_ARCSEC = 1222.12
 
 
 def Tb_source(Snu,freq,theta1,theta2,z,
-              Snu_err=None,theta1_err=None,theta2_err=None):
+              Snu_err=None,theta1_err=None,theta2_err=None,
+              theta_err_correlated=False):
     """
     Rest-frame brightness temperature of a source with deconvolved Gaussian
     FWHM axes theta1, theta2:
@@ -1159,6 +1160,12 @@ def Tb_source(Snu,freq,theta1,theta2,z,
         Redshift; (1+z) converts the observed-frame value to the rest frame.
     Snu_err, theta1_err, theta2_err : float, optional
         1-sigma errors, propagated in quadrature.
+    theta_err_correlated : bool
+        False (default, historical): the two axis errors are independent and
+        add in quadrature. True: they are fully correlated -- both axes derive
+        from ONE radius (theta = 2 R, or 2 R and 2 R q with q fixed) -- so the
+        size term is theta1_err/theta1 + theta2_err/theta2 (= 2 sigma_R/R),
+        still added in quadrature to the flux term.
 
     Returns
     -------
@@ -1172,9 +1179,13 @@ def Tb_source(Snu,freq,theta1,theta2,z,
     Tb = (_TB_GAUSS_MJY_GHZ_ARCSEC * (1 + z) * (Snu * 1000.0)
           / (freq * freq * theta1 * theta2))
     if (Snu_err is not None) and (theta1_err is not None) and (theta2_err is not None):
-        Tb_err = Tb * np.sqrt((Snu_err/Snu)**2.0 
-                              + (theta1_err/theta1)**2.0 
-                              + (theta2_err/theta2)**2.0)
+        if theta_err_correlated:
+            Tb_err = Tb * np.sqrt((Snu_err/Snu)**2.0
+                                  + (theta1_err/theta1 + theta2_err/theta2)**2.0)
+        else:
+            Tb_err = Tb * np.sqrt((Snu_err/Snu)**2.0 
+                                  + (theta1_err/theta1)**2.0 
+                                  + (theta2_err/theta2)**2.0)
         return(Tb,Tb_err)
     elif (Snu_err is not None):
         Tb_err = Tb * (Snu_err/Snu)
@@ -1377,6 +1388,52 @@ def extrapolate_flux_array(fluxes, flux_errors, frequencies, alpha=None, sigma=3
 def Olim(Omaj,SNR):
     Olim_ = Omaj * np.sqrt((4*np.log(2)/np.pi) * np.log(SNR/(SNR-1)))
     return(Olim_)
+
+
+def size_limit_flags(R, R_err, theta_maj, theta_min, theta_lim_maj, theta_lim_min,
+                     preset=False, rel_max=0.5):
+    """
+    Is a fitted/measured size a measurement or only a limit?
+
+    Precedence of `flag`:
+      'preset'        the size was fixed by the prior (e.g. the point-like
+                      Rn in [0.98, 1] px), so it was not measured;
+      'unresolved'    theta_maj < theta_lim_maj, the smallest Gaussian FWHM
+                      distinguishable from a point source at this SNR
+                      (Lobanov 2005, `Olim`; same rule as the documented
+                      notebook's `add_tb_flags`);
+      'unconstrained' R_err / R > rel_max: the 1-sigma interval reaches
+                      (nearly) zero, where linear propagation to areas (2 pi R
+                      sigma) and T_b (1/R^2) breaks down;
+      'measured'      otherwise.
+    For any flag but 'measured' the size is an UPPER limit and T_b a LOWER one.
+
+    R and R_err in any one unit; theta_* in another common unit (FWHM).
+    Returns dict(flag, rel_err, R_lo, R_hi, theta_scale_lim):
+      R_lo, R_hi       the 1-sigma interval, max(R - R_err, 0) and R + R_err;
+      theta_scale_lim  (theta_maj*theta_min) / (theta_lim_maj*theta_lim_min),
+                       the factor that takes a T_b at the fitted size to T_b
+                       at theta_lim (T_b ~ 1/(theta_maj theta_min)); area
+                       scales by its inverse.
+    """
+    R = float(R)
+    R_err = float(R_err) if R_err is not None else np.nan
+    rel = R_err / R if (R > 0 and np.isfinite(R_err)) else np.nan
+    _lim_ok = (np.isfinite(theta_lim_maj) and theta_lim_maj > 0
+               and np.isfinite(theta_maj))
+    if preset:
+        flag = 'preset'
+    elif _lim_ok and theta_maj < theta_lim_maj:
+        flag = 'unresolved'
+    elif np.isfinite(rel) and rel > rel_max:
+        flag = 'unconstrained'
+    else:
+        flag = 'measured'
+    R_lo = max(R - R_err, 0.0) if np.isfinite(R_err) else np.nan
+    R_hi = R + R_err if np.isfinite(R_err) else np.nan
+    _den = theta_lim_maj * theta_lim_min
+    scale = (theta_maj * theta_min / _den) if (_lim_ok and _den > 0) else np.nan
+    return dict(flag=flag, rel_err=rel, R_lo=R_lo, R_hi=R_hi, theta_scale_lim=scale)
 
 def deconv_R50(R50conv,theta12):
     return(np.sqrt(4*R50conv**2.0 - theta12**2.0 )/2)
