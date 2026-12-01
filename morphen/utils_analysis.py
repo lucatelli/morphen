@@ -250,6 +250,36 @@ def assemble_decomp_table(rows):
     return df[lead + [c for c in df.columns if c not in lead]]
 
 
+def model_component_dilation_size(model_list, which_model):
+    """Dilation size `compute_model_properties` uses for a model list."""
+    if which_model == 'conv':
+        return get_dilation_size(model_list[0])
+    return 2
+
+
+def model_component_mask(model_component, rms, mask_region=None, sigma_mask=5.0,
+                         dilation_size=2, iterations=2, PLOT=False):
+    """
+    The measurement mask of ONE fitted model component, exactly as
+    `compute_model_properties` builds it: a `mask_dilation` of the component
+    image at `sigma_mask * rms`, falling back to `mask_region` when that is
+    empty. The caller multiplies by `mask_region` (as `compute_model_properties`
+    does when it passes `mask_component * mask_region` to `measures`).
+
+    Shared with `model_size_errors_from_covariance` so that the fit-propagated
+    size errors are measured inside the very same aperture.
+    """
+    _, mask_component = mask_dilation(model_component,
+                                      rms=rms,
+                                      sigma=sigma_mask,
+                                      dilation_size=dilation_size,
+                                      iterations=iterations,
+                                      PLOT=PLOT)
+    if np.nansum(mask_component) == 0 and mask_region is not None:
+        mask_component = mask_region
+    return mask_component
+
+
 def compute_model_properties(model_list,  # the model list of each component
                              which_model,  # `convolved` or `deconvolved`?
                              residualname,
@@ -260,9 +290,22 @@ def compute_model_properties(model_list,  # the model list of each component
                              last_level = 1.5,
                              vmin_factor=1.0,
                              iterations = 2,
-                             verbose=0):
+                             verbose=0,
+                             do_petro=True,
+                             petro_fallback=True,
+                             radii_err_floor=None):
     """
     Helper function function to calculate model component properties.
+
+    `do_petro` / `petro_fallback` are passed to `measures` (defaults = the
+    original behaviour: Petrosian properties computed).
+
+    `radii_err_floor` (default None: no effect) maps the 1-based component
+    index to a {fraction: sigma_px} dict, passed to `measures` so that the
+    component's C*radii_err become max(growth-curve error, sigma). It is
+    produced by `model_size_errors_from_covariance` (image_fitting.py) from the
+    fit covariance. The mask used for each component is built by
+    `model_component_mask`, the same helper that function uses.
 
     For each model component fitted to a data using the sercic profile, perform morphometry on each
     component image, both deconvolved and convolved images.
@@ -302,36 +345,13 @@ def compute_model_properties(model_list,  # the model list of each component
             #     print(' --==>> STD RMS of model bkg: ', rms)
             #     print(' --==>> Ratio rms_model/rms_bkg: ', rms_model/rms)
 
-            _, mask_component = mask_dilation(model_component,
-                                            rms=rms_model,
-                                            sigma=sigma_mask, 
-                                            dilation_size=dilation_size,
-                                            iterations=iterations, 
-                                            PLOT=True)
-            # """#testing"""
-            # if which_model == 'deconv':
-            #     if np.nansum(mask_component) == 0 and mask_region is not None:
-            #         mask_component = mask_region
-            # """---"""
-            
-            """#testing"""
-            if np.nansum(mask_component) == 0 and mask_region is not None:
-                # _, mask_component = mask_dilation(model_component,
-                #                                 rms=rms_model,
-                #                                 sigma=3.0, 
-                #                                 dilation_size=dilation_size,
-                #                                 iterations=iterations, 
-                #                                 PLOT=True)
-                # if np.nansum(mask_component) == 0 and mask_region is not None:
-                #     _, mask_component = mask_dilation(model_component,
-                #                                     rms=mad_std(model_component_data),
-                #                                     sigma=1.0, 
-                #                                     dilation_size=dilation_size,
-                #                                     iterations=iterations, 
-                #                                     PLOT=True)    
-                # mask_component = mask_component * mask_region
-                mask_component = mask_region
-            """---"""
+            mask_component = model_component_mask(model_component,
+                                                  rms=rms_model,
+                                                  mask_region=mask_region,
+                                                  sigma_mask=sigma_mask,
+                                                  dilation_size=dilation_size,
+                                                  iterations=iterations,
+                                                  PLOT=True)
 
 
             # print('number of pixesl in model mask = ', np.sum(mask_component))
@@ -350,7 +370,11 @@ def compute_model_properties(model_list,  # the model list of each component
                                             show_figure = show_figure,
                                             apply_mask=False,
                                             # data_2D=load_fits_data(model_component),
-                                            rms=rms_model)
+                                            rms=rms_model,
+                                            do_petro=do_petro,
+                                            petro_fallback=petro_fallback,
+                                            radii_err_floor=(None if radii_err_floor is None
+                                                             else radii_err_floor.get(kk)))
 
             model_properties[f"model_c_{which_model}_{kk}_props"] = properties.copy()
             # model_properties[f"model_c_{which_model}_{kk}_props"]['model_file'] = model_component
