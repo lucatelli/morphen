@@ -2253,7 +2253,12 @@ class sersic_multifit_radio():
                  method2='least_squares',
                  parameters_mini_init = None,
                  z = 0.01,
-                 verbose=0):
+                 verbose=0,
+                 decomp_panels='data',
+                 do_petro=True,
+                 fit_errors='correlated',
+                 noise_acf='beam',
+                 n_size_draws=200):
         """
         Parameters
         ----------
@@ -2325,6 +2330,33 @@ class sersic_multifit_radio():
             Method for the second pass of the fit.
         z : float
             Redshift of the source.
+        decomp_panels : str
+            What the three maps of the decomposition figure show: 'data'
+            (default, original figure), 'nobkg' (fitted sky removed once) or
+            'model' (fitted models only). Display only; see
+            `plot_decomp_results`.
+        do_petro : bool
+            Compute the Petrosian properties (R50, Rp, C1p, C2p, I50, ...) of
+            the data, components, compact/diffuse sums and regions after the
+            fit. Default True (original behaviour). They are output columns
+            only, except that the automatic compact/diffuse classification
+            uses I50 -- so False requires `comp_ids`. The fit, fluxes, C*radii
+            and decomposition numbers do not depend on it. See
+            `run_image_fitting`.
+        fit_errors : {'correlated', 'white'}
+            'correlated' (default): parameter errors from the sandwich
+            covariance under beam-correlated noise, propagated into the sizes
+            of every model-component image and into theta, T_b, areas and
+            surface brightnesses by `decompose_emission`. Parameters at a
+            bound or in a preset window (the point-like Rn) get NaN errors and
+            are flagged `preset`. 'white' reproduces the previous results
+            exactly (LMFIT's independent-pixel errors, roughly 10x too small
+            on a restored image). See `run_image_fitting`.
+        noise_acf : {'beam', 'residual'}
+            Noise ACF for 'correlated': the restoring beam (default) or the
+            ACF measured on the residual image.
+        n_size_draws : int
+            Draws used to propagate the covariance into the model sizes.
         """
         self.input_data = input_data
         self.SE = SE
@@ -2373,6 +2405,16 @@ class sersic_multifit_radio():
         self.use_weights = use_weights
         self.is_bkg_map_conv = is_bkg_map_conv
         self.verbose = verbose
+        # What the three maps of plot_decomp_results show: 'data' (default),
+        # 'nobkg' or 'model'. Display only; see plot_decomp_results.
+        self.decomp_panels = decomp_panels
+        # Petrosian properties after the fit (output columns only; see
+        # run_image_fitting). False requires comp_ids.
+        self.do_petro = do_petro
+        # Parameter-error model (see run_image_fitting / fit_covariance_correlated).
+        self.fit_errors = fit_errors
+        self.noise_acf = noise_acf
+        self.n_size_draws = n_size_draws
 
         # Every per-component fit control is materialised from each component's
         # preset, at exactly `n_components` entries, with anything the caller
@@ -2467,7 +2509,12 @@ class sersic_multifit_radio():
                                     fix_x0_y0 = self.fix_x0_y0,
                                     parameters_mini_init = self.parameters_mini_init,
                                     sigma=self.sigma,
-                                    logger=_logging_.logger,verbose=self.verbose)
+                                    logger=_logging_.logger,verbose=self.verbose,
+                                    decomp_panels=self.decomp_panels,
+                                    do_petro=self.do_petro,
+                                    fit_errors=self.fit_errors,
+                                    noise_acf=self.noise_acf,
+                                    n_size_draws=self.n_size_draws)
 
         # `comp_ids` may have been left empty for `run_image_fitting` to work out
         # from the compact/diffuse classification. Read the resolved split back,
@@ -2617,7 +2664,8 @@ class sersic_multifit_general():
                  is_bkg_map_conv = False,
                  convolution_mode='GPU',method1='least_squares',
                  method2='least_squares',z = 0.01,
-                 save_name_append = ''):
+                 save_name_append = '',
+                 decomp_panels='data'):
 
         self.input_data = input_data
         self.SE = SE
@@ -2801,6 +2849,7 @@ class sersic_multifit_general():
         self.scale_covar = scale_covar
 
         self.save_name_append = save_name_append
+        self.decomp_panels = decomp_panels
 
         self.__sersic_general()
 
@@ -2950,7 +2999,8 @@ class sersic_multifit_general():
             # beam, so without this `beam_shape` returns its "one pixel is one
             # resolution element" sentinel and the report showed 0.5 px.
             psfname=self.input_data.psfname,
-            special_name=special_name)
+            special_name=special_name,
+            decomp_panels=self.decomp_panels)
         # print(self.bkg_images[-1])
         mlibs.plot_fit_results(imagename=self.input_data.filename, 
                                model_dict=self.model_dict,
@@ -3063,6 +3113,15 @@ class morphometry():
         pass
         
     pass
+
+def _sb_err(value, S, S_err, A, A_err):
+    """
+    1-sigma error of a surface brightness value = k*S/A: flux and area terms
+    in quadrature. A non-finite area error (preset size) adds nothing.
+    """
+    _ta = (A_err / A) if (np.isfinite(A_err) and A not in (0, None)) else 0.0
+    return float(abs(value) * np.sqrt((S_err / S) ** 2 + _ta ** 2))
+
 
 class decompose_emission():
     def __init__(self,input_data,SMFR,z=0.01,frequency=None):
@@ -3190,12 +3249,31 @@ class decompose_emission():
         _logging_.logger.info(f'-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+')
         
         # results from sersic fitting
+        # lmfit leaves .stderr = None for a parameter that did not vary (fixed
+        # or tied, e.g. a point-like Rn) or when the covariance could not be
+        # estimated; `None * x` raised TypeError and aborted the decomposition.
+        # Use NaN for the error instead (a float stderr is passed unchanged).
+        _Rn_stderr = self.SMFR.result_mini.params[f'f{component_id}_Rn'].stderr
+        if _Rn_stderr is None:
+            _Rn_stderr = np.nan
+        # fit_errors='correlated' (run_image_fitting): errors are the sandwich
+        # ones, and an Rn held at a bound / in a preset window (point-like
+        # core) has NaN error -- its value was set by the prior, not measured.
+        # Everything below that is gated on `_corr` is new; with 'white' the
+        # summary is unchanged.
+        _einfo = getattr(self.SMFR.result_mini, 'errors_corr', None)
+        _corr = _einfo is not None
+        _rn_held = _corr and (f'f{component_id}_Rn' in
+                              list(_einfo['at_bound']) + list(_einfo['preset'])
+                              + list(_einfo.get('unconstrained', [])))
+        if _corr:
+            dec_summary[f'f{component_id}_Rn_preset'] = bool(_rn_held)
         dec_summary[f'f{component_id}_Rn'] = \
             self.SMFR.result_mini.params[f'f{component_id}_Rn'].value * self.pix_to_pc
         dec_summary[f'f{component_id}_Rn_err'] = \
-            self.SMFR.result_mini.params[f'f{component_id}_Rn'].stderr * self.pix_to_pc
+            _Rn_stderr * self.pix_to_pc
         A_Rn,A_Rn_err = mlibs.radii_to_area(self.SMFR.result_mini.params[f'f{component_id}_Rn'].value,
-                                            self.SMFR.result_mini.params[f'f{component_id}_Rn'].stderr)
+                                            _Rn_stderr)
         dec_summary[f'f{component_id}_A_Rn'] = \
             mlibs.pix_area_to_kpc_area(A_Rn,self.pix_to_pc)
         dec_summary[f'f{component_id}_A_Rn_err'] = \
@@ -3206,7 +3284,7 @@ class decompose_emission():
             theta_Rn_min_pc,theta_Rn_min_pc_err,\
             theta_Rn_pc,theta_Rn_pc_err = \
             mlibs.R50_to_fwhm(self.SMFR.result_mini.params[f'f{component_id}_Rn'].value,
-                              self.SMFR.result_mini.params[f'f{component_id}_Rn'].stderr,
+                              _Rn_stderr,
                               q_ratio = (1-self.SMFR.result_mini.params[f'f{component_id}_ell'].value),
                               scale = self.pix_to_pc)
             
@@ -3214,7 +3292,7 @@ class decompose_emission():
             theta_Rn_min_asec,theta_Rn_min_asec_err, \
             theta_Rn_asec,theta_Rn_asec_err = \
             mlibs.R50_to_fwhm(self.SMFR.result_mini.params[f'f{component_id}_Rn'].value,
-                              self.SMFR.result_mini.params[f'f{component_id}_Rn'].stderr,
+                              _Rn_stderr,
                               q_ratio = (1-self.SMFR.result_mini.params[f'f{component_id}_ell'].value),
                               scale = self.cell_size)
         
@@ -3248,9 +3326,29 @@ class decompose_emission():
 
         # theta_Rn_maj_asec_err = self.SMFR.components_conv_props['bmajor'].iloc[0]/(2*peak_snr*theta_Rn_maj_asec)
         # theta_Rn_min_asec_err = self.SMFR.components_conv_props['bminor'].iloc[0]/(2*peak_snr*theta_Rn_min_asec)
-        theta_Rn_maj_asec_err = self.SMFR.components_conv_props['bmajor'].iloc[0]/(2*peak_snr)
-        theta_Rn_min_asec_err = self.SMFR.components_conv_props['bminor'].iloc[0]/(2*peak_snr)
-        theta_Rn_asec_err = np.sqrt(theta_Rn_maj_asec_err**2 + theta_Rn_min_asec_err**2)
+        _cond_maj = self.SMFR.components_conv_props['bmajor'].iloc[0]/(2*peak_snr)
+        _cond_min = self.SMFR.components_conv_props['bminor'].iloc[0]/(2*peak_snr)
+        if not _corr:
+            # Historical: the asec errors are REPLACED by the Condon (1997)
+            # beam/(2 SNR) term, while the pc ones keep the fit error.
+            theta_Rn_maj_asec_err = _cond_maj
+            theta_Rn_min_asec_err = _cond_min
+            theta_Rn_asec_err = np.sqrt(theta_Rn_maj_asec_err**2 + theta_Rn_min_asec_err**2)
+        else:
+            # One error for one quantity: the fit error in both units, with the
+            # Condon term only as a floor (it is ~0.01 px at high SNR and has
+            # nothing to say about model degeneracies). NaN stays NaN for a
+            # preset Rn.
+            _cond = np.sqrt(_cond_maj * _cond_min)
+            dec_summary[f'f{component_id}_theta_Rn_asec_err_condon'] = _cond
+            _a2pc = self.pix_to_pc / self.cell_size
+            if not _rn_held:
+                theta_Rn_maj_asec_err = np.fmax(theta_Rn_maj_asec_err, _cond_maj)
+                theta_Rn_min_asec_err = np.fmax(theta_Rn_min_asec_err, _cond_min)
+                theta_Rn_asec_err = np.fmax(theta_Rn_asec_err, _cond)
+                theta_Rn_maj_pc_err = np.fmax(theta_Rn_maj_pc_err, _cond_maj * _a2pc)
+                theta_Rn_min_pc_err = np.fmax(theta_Rn_min_pc_err, _cond_min * _a2pc)
+                theta_Rn_pc_err = np.fmax(theta_Rn_pc_err, _cond * _a2pc)
 
         
         Snu = self.SMFR.components_conv_props.loc[f'model_c_conv_{component_id}_props']['total_flux_mask']
@@ -3275,14 +3373,20 @@ class decompose_emission():
         dec_summary[f'comp_{component_id}_Snu_d'] = _dcp['total_flux_mask']
         dec_summary[f'comp_{component_id}_Snu_d_err'] = _dcp['total_flux_error']
         
+        # A preset (unmeasured) size is an upper limit, so T_b(Rn) is a LOWER
+        # limit; its error then carries the flux term only.
+        _tb_th1_err = 0.0 if _rn_held else theta_Rn_maj_asec_err
+        _tb_th2_err = 0.0 if _rn_held else theta_Rn_min_asec_err
         TB_Rn,TB_Rn_err  = mlibs.Tb_source(Snu=Snu,
                                     freq=self.frequency, #in GHz
                                     theta1=theta_Rn_maj_asec, 
                                     theta2=theta_Rn_min_asec,
                                     z=self.z,
-                                    theta1_err=theta_Rn_maj_asec_err, 
-                                    theta2_err=theta_Rn_min_asec_err,
-                                    Snu_err = Snu_err)
+                                    theta1_err=_tb_th1_err, 
+                                    theta2_err=_tb_th2_err,
+                                    Snu_err = Snu_err,
+                                    # both axes come from ONE radius
+                                    theta_err_correlated=_corr)
         
         TB_R50,TB_R50_err  = mlibs.Tb_source(Snu=Snu,
                                     freq=self.frequency, #in GHz
@@ -3291,7 +3395,8 @@ class decompose_emission():
                                     z=self.z,
                                     theta1_err=theta_R50_maj_asec_err, 
                                     theta2_err=theta_R50_min_asec_err,
-                                    Snu_err = Snu_err)
+                                    Snu_err = Snu_err,
+                                    theta_err_correlated=_corr)
 
         
         dec_summary[f'f{component_id}_theta_Rn_maj_pc'] = theta_Rn_maj_pc
@@ -3360,6 +3465,18 @@ class decompose_emission():
         dec_summary[f'comp_{component_id}_s_Snu_A95_d_err'] = Snu_err / dec_summary[f'comp_{component_id}_A_R95_d']
         dec_summary[f'comp_{component_id}_s_Snu_A_Rn'] = 0.5*Snu / dec_summary[f'f{component_id}_A_Rn']
         dec_summary[f'comp_{component_id}_s_Snu_A_Rn_err'] = 0.5*Snu_err / dec_summary[f'f{component_id}_A_Rn']
+        if _corr:
+            # Include the area error (historically flux-only); a NaN area error
+            # (preset Rn) contributes nothing -- that value is a lower limit.
+            for _sk, _ak in (('s_Snu_A50_d', 'A_R50_d'), ('s_Snu_A95_d', 'A_R95_d')):
+                dec_summary[f'comp_{component_id}_{_sk}_err'] = _sb_err(
+                    dec_summary[f'comp_{component_id}_{_sk}'], Snu, Snu_err,
+                    dec_summary[f'comp_{component_id}_{_ak}'],
+                    dec_summary[f'comp_{component_id}_{_ak}_err'])
+            dec_summary[f'comp_{component_id}_s_Snu_A_Rn_err'] = _sb_err(
+                dec_summary[f'comp_{component_id}_s_Snu_A_Rn'], Snu, Snu_err,
+                dec_summary[f'f{component_id}_A_Rn'],
+                dec_summary[f'f{component_id}_A_Rn_err'])
 
         #CONVOLVED QUANTITIES
         conv_summary[f'comp_{component_id}_R50'] = self.SMFR.components_conv_props.loc[f'model_c_conv_{component_id}_props']['C50radii'] * self.pix_to_pc
@@ -3387,39 +3504,179 @@ class decompose_emission():
         conv_summary[f'comp_{component_id}_s_Snu_A50_err'] = 0.5*Snu_err / conv_summary[f'comp_{component_id}_A_R50']
         conv_summary[f'comp_{component_id}_s_Snu_A95'] = Snu / conv_summary[f'comp_{component_id}_A_R95']
         conv_summary[f'comp_{component_id}_s_Snu_A95_err'] = Snu_err / conv_summary[f'comp_{component_id}_A_R95']
+        if _corr:
+            for _sk, _ak in (('s_Snu_A50', 'A_R50'), ('s_Snu_A95', 'A_R95')):
+                conv_summary[f'comp_{component_id}_{_sk}_err'] = _sb_err(
+                    conv_summary[f'comp_{component_id}_{_sk}'], Snu, Snu_err,
+                    conv_summary[f'comp_{component_id}_{_ak}'],
+                    conv_summary[f'comp_{component_id}_{_ak}_err'])
         
+        # -- Sizes that are only limits (fit_errors='correlated' only) ----------
+        # A size is a LIMIT, not a measurement, when it was preset by the prior,
+        # when it is below the Lobanov (2005) resolution limit at this SNR, or
+        # when its 1-sigma interval reaches ~zero (sigma_R/R > 0.5), where the
+        # linear propagation to areas (2 pi R sigma) and T_b (1/R^2) breaks
+        # down. Then sizes/areas are upper limits and T_b lower limits; the
+        # +/- values stay in the dicts, the `_lim`/`_lo`/`_hi` keys and flags
+        # are added. See `radio_utils.size_limit_flags`.
+        _flag = {'Rn': 'measured', 'R50': 'measured', 'R95': 'measured'}
+        _lim_info = {}
+        if _corr:
+            cid = component_id
+            _bmaj = float(self.SMFR.components_conv_props['bmajor'].iloc[0])
+            _bmin = float(self.SMFR.components_conv_props['bminor'].iloc[0])
+            _snr = float(peak_snr)
+            if np.isfinite(_snr) and _snr > 1.0:
+                _tlim_maj = float(mlibs.Olim(_bmaj, _snr))
+                _tlim_min = float(mlibs.Olim(_bmin, _snr))
+            else:
+                _tlim_maj = _tlim_min = np.nan
+            dec_summary[f'f{cid}_theta_lim_maj_asec'] = _tlim_maj
+            dec_summary[f'f{cid}_theta_lim_min_asec'] = _tlim_min
+            _a2pc = self.pix_to_pc / self.cell_size
+            # area (kpc^2) of a circular Gaussian of FWHM theta_lim: radius = FWHM/2
+            _A_tlim = (np.pi * (0.5 * _tlim_maj * _a2pc) * (0.5 * _tlim_min * _a2pc) / 1e6
+                       if np.isfinite(_tlim_maj) else np.nan)
+            _sS = float(Snu_err / Snu) if Snu else np.nan
+
+            def _area(r_pc):
+                return np.pi * (r_pc / 1e3) ** 2
+
+            for _X, _R, _Rerr, _th1, _th2, _Tb in (
+                    ('Rn', dec_summary[f'f{cid}_Rn'], dec_summary[f'f{cid}_Rn_err'],
+                     theta_Rn_maj_asec, theta_Rn_min_asec, TB_Rn),
+                    ('R50', dec_summary[f'comp_{cid}_R50_d'],
+                     dec_summary[f'comp_{cid}_R50_d_err'],
+                     theta_R50_maj_asec, theta_R50_min_asec, TB_R50)):
+                _f = mlibs.size_limit_flags(_R, _Rerr, _th1, _th2, _tlim_maj, _tlim_min,
+                                            preset=_rn_held)
+                _flag[_X] = _f['flag']
+                _lim_info[_X] = _f
+                dec_summary[f'f{cid}_{_X}_size_flag'] = _f['flag']
+                dec_summary[f'f{cid}_Tb_{_X}_lower_limit'] = _f['flag'] != 'measured'
+                _Rlo, _Rhi = _f['R_lo'], _f['R_hi']
+                _tb_lo = (_Tb * (_R / _Rhi) ** 2 * (1 - _sS)
+                          if np.isfinite(_Rhi) and _Rhi > 0 else np.nan)
+                _tb_hi = (np.nan if not np.isfinite(_Rlo) else
+                          (_Tb * (_R / _Rlo) ** 2 * (1 + _sS) if _Rlo > 0 else np.inf))
+                dec_summary[f'f{cid}_Tb_{_X}_lo'] = _tb_lo
+                dec_summary[f'f{cid}_Tb_{_X}_hi'] = _tb_hi
+                _sc = _f['theta_scale_lim']
+                if _f['flag'] == 'unresolved':
+                    _tb_lim = _Tb * _sc
+                elif _f['flag'] == 'unconstrained':
+                    _tb_lim = _tb_lo
+                elif _f['flag'] == 'preset' and np.isfinite(_sc):
+                    _tb_lim = _Tb * min(1.0, _sc)
+                else:
+                    _tb_lim = _Tb
+                dec_summary[f'f{cid}_Tb_{_X}_lim'] = _tb_lim
+
+            # areas: A_Rn on the Rn basis; A50_d / A95_d on the R50 basis
+            _R95, _R95e = (dec_summary[f'comp_{cid}_R95_d'],
+                           dec_summary[f'comp_{cid}_R95_d_err'])
+            if _flag['R50'] != 'measured':
+                _flag['R95'] = _flag['R50']
+            elif np.isfinite(_R95e) and _R95 > 0 and _R95e / _R95 > 0.5:
+                _flag['R95'] = 'unconstrained'
+            dec_summary[f'f{cid}_R95_size_flag'] = _flag['R95']
+            _R50 = dec_summary[f'comp_{cid}_R50_d']
+            for _key, _X, _R, _Rerr, _A, _Atl in (
+                    (f'f{cid}_A_Rn', 'Rn', dec_summary[f'f{cid}_Rn'],
+                     dec_summary[f'f{cid}_Rn_err'], dec_summary[f'f{cid}_A_Rn'], _A_tlim),
+                    (f'comp_{cid}_A_R50_d', 'R50', _R50,
+                     dec_summary[f'comp_{cid}_R50_d_err'],
+                     dec_summary[f'comp_{cid}_A_R50_d'], _A_tlim),
+                    (f'comp_{cid}_A_R95_d', 'R95', _R95, _R95e,
+                     dec_summary[f'comp_{cid}_A_R95_d'],
+                     _A_tlim * (_R95 / _R50) ** 2 if _R50 > 0 else np.nan)):
+                _Rlo = max(_R - _Rerr, 0.0) if np.isfinite(_Rerr) else np.nan
+                _Rhi = _R + _Rerr if np.isfinite(_Rerr) else np.nan
+                dec_summary[f'{_key}_lo'] = _area(_Rlo)
+                dec_summary[f'{_key}_hi'] = _area(_Rhi)
+                _fl = _flag[_X]
+                dec_summary[f'{_key}_upper_limit'] = _fl != 'measured'
+                if _fl == 'unresolved':
+                    _alim = _Atl
+                elif _fl == 'unconstrained':
+                    _alim = _area(_Rhi)
+                elif _fl == 'preset':
+                    _alim = np.fmax(_A, _Atl)
+                else:
+                    _alim = _A
+                dec_summary[f'{_key}_lim'] = _alim
+
+        def _why(X):
+            # short reason for a limit, for the log lines
+            fl = _flag[X]
+            if fl == 'preset':
+                return 'preset size'
+            if fl == 'unresolved':
+                return (f"unresolved: theta < theta_lim="
+                        f"{dec_summary[f'f{component_id}_theta_lim_maj_asec']:.4f}\"")
+            if fl == 'unconstrained':
+                _i = _lim_info.get(X)
+                _r = _i['rel_err'] if _i is not None else np.nan
+                return f"unconstrained: sigma_R/R={_r:.2f}" if np.isfinite(_r) \
+                    else 'unconstrained: sigma_R/R > 0.5'
+            return ''
+
         _logging_.logger.info(f"Snu = {1000*dec_summary[f'comp_{component_id}_Snu']:.2f}" 
                               f" +/- {1000*dec_summary[f'comp_{component_id}_Snu_err']:.2f} mJy")
-        _logging_.logger.info(f"Rn = {dec_summary[f'f{component_id}_Rn']:.2f}" 
-                              f" +/- {dec_summary[f'f{component_id}_Rn_err']:.2f} pc")
+        if _rn_held:
+            _logging_.logger.info(f"Rn = {dec_summary[f'f{component_id}_Rn']:.2f} pc "
+                                  f"(preset, at bound: not measured; sizes from it are "
+                                  f"upper limits, Tb_Rn a lower limit)")
+        else:
+            _logging_.logger.info(f"Rn = {dec_summary[f'f{component_id}_Rn']:.2f}" 
+                                  f" +/- {dec_summary[f'f{component_id}_Rn_err']:.2f} pc"
+                                  f"{'' if _flag['Rn'] == 'measured' else ' (' + _why('Rn') + ': upper limit)'}")
+        # Sizes that are limits say so on every line that depends on them.
+        _s50 = '' if _flag['R50'] == 'measured' else f" ({_why('R50')}: upper limit)"
+        _s95 = '' if _flag['R95'] == 'measured' else f" ({_why('R95')}: upper limit)"
+        _sRn = '' if _flag['Rn'] == 'measured' else f" ({_why('Rn')}: upper limit)"
         _logging_.logger.info(f"R50_d = {dec_summary[f'comp_{component_id}_R50_d']:.2f}"
-                              f" +/- {dec_summary[f'comp_{component_id}_R50_d_err']:.2f} pc")
+                              f" +/- {dec_summary[f'comp_{component_id}_R50_d_err']:.2f} pc{_s50}")
         # _logging_.logger.info(f"R95_d = {dec_summary[f'comp_{component_id}_R95_d']:.2f} pc")
         _logging_.logger.info(f"R95_d = {dec_summary[f'comp_{component_id}_R95_d']:.2f}"
-                              f" +/- {dec_summary[f'comp_{component_id}_R95_d_err']:.2f} pc")
+                              f" +/- {dec_summary[f'comp_{component_id}_R95_d_err']:.2f} pc{_s95}")
         
         _logging_.logger.info(f"R50 = {conv_summary[f'comp_{component_id}_R50']:.2f}"
                               f" +/- {conv_summary[f'comp_{component_id}_R50_err']:.2f} pc")
         _logging_.logger.info(f"R95 = {conv_summary[f'comp_{component_id}_R95']:.2f}"
                               f" +/- {conv_summary[f'comp_{component_id}_R95_err']:.2f} pc")            
 
-        _logging_.logger.info(f"Theta_Rn = {dec_summary[f'f{component_id}_theta_Rn_pc']:.2f}" 
-                              f" +/- {dec_summary[f'f{component_id}_theta_Rn_pc_err']:.2f} pc")
+        if _rn_held:
+            _logging_.logger.info(f"Theta_Rn = {dec_summary[f'f{component_id}_theta_Rn_pc']:.2f}"
+                                  f" pc{_sRn}")
+        else:
+            _logging_.logger.info(f"Theta_Rn = {dec_summary[f'f{component_id}_theta_Rn_pc']:.2f}" 
+                                  f" +/- {dec_summary[f'f{component_id}_theta_Rn_pc_err']:.2f} pc{_sRn}")
         _logging_.logger.info(f"Theta_R50 = {dec_summary[f'f{component_id}_theta_R50_pc']:.2f}"
-                                f" +/- {dec_summary[f'f{component_id}_theta_R50_pc_err']:.2f} pc")
+                                f" +/- {dec_summary[f'f{component_id}_theta_R50_pc_err']:.2f} pc{_s50}")
         # Tb_source returns K (rest frame, Gaussian constant) since Nov 2026.
-        _logging_.logger.info(f"Tb_Rn = {dec_summary[f'f{component_id}_Tb_Rn']:.4g}"
-                              f" +/- {dec_summary[f'f{component_id}_Tb_Rn_err']:.2g} K")
-        _logging_.logger.info(f"Tb_R50 = {dec_summary[f'f{component_id}_Tb_R50']:.4g}"
-                                f" +/- {dec_summary[f'f{component_id}_Tb_R50_err']:.2g} K")
+        for _X in ('Rn', 'R50'):
+            _tb = dec_summary[f'f{component_id}_Tb_{_X}']
+            _tbe = dec_summary[f'f{component_id}_Tb_{_X}_err']
+            if _flag[_X] == 'measured':
+                _logging_.logger.info(f"Tb_{_X} = {_tb:.4g} +/- {_tbe:.2g} K")
+            else:
+                _logging_.logger.info(f"Tb_{_X} > {dec_summary[f'f{component_id}_Tb_{_X}_lim']:.4g} K"
+                                      f" (lower limit; {_why(_X)}); at the fitted size "
+                                      f"{_tb:.4g} +/- {_tbe:.2g} K")
 
 
-        _logging_.logger.info(f"A_Rn = ({1e3*dec_summary[f'f{component_id}_A_Rn']:.3f}" 
-                              f" +/- {1e3*dec_summary[f'f{component_id}_A_Rn_err']:.3f}) x 1e-3 kpc^2")
-        _logging_.logger.info(f"A50_d = ({1e3*dec_summary[f'comp_{component_id}_A_R50_d']:.3f}"
-                              f" +/- {1e3*dec_summary[f'comp_{component_id}_A_R50_d_err']:.3f}) x 1e-3 kpc^2")
-        _logging_.logger.info(f"A95_d = ({1e3*dec_summary[f'comp_{component_id}_A_R95_d']:.3f}"
-                              f" +/- {1e3*dec_summary[f'comp_{component_id}_A_R95_d_err']:.3f}) x 1e-3 kpc^2")
+        for _lbl, _key, _X, _err_key in (
+                ('A_Rn', f'f{component_id}_A_Rn', 'Rn', f'f{component_id}_A_Rn_err'),
+                ('A50_d', f'comp_{component_id}_A_R50_d', 'R50', f'comp_{component_id}_A_R50_d_err'),
+                ('A95_d', f'comp_{component_id}_A_R95_d', 'R95', f'comp_{component_id}_A_R95_d_err')):
+            if _flag[_X] == 'measured':
+                _logging_.logger.info(f"{_lbl} = ({1e3*dec_summary[_key]:.3f}"
+                                      f" +/- {1e3*dec_summary[_err_key]:.3f}) x 1e-3 kpc^2")
+            else:
+                _logging_.logger.info(f"{_lbl} < {1e3*dec_summary[_key + '_lim']:.3f} x 1e-3 kpc^2"
+                                      f" (upper limit; {_why(_X)}); at the fitted size "
+                                      f"{1e3*dec_summary[_key]:.3f} x 1e-3 kpc^2")
         _logging_.logger.info(f"A50 = ({1e3*conv_summary[f'comp_{component_id}_A_R50']:.3f}"
                               f" +/- {1e3*conv_summary[f'comp_{component_id}_A_R50_err']:.3f}) x 1e-3 kpc^2")
         _logging_.logger.info(f"A95 = ({1e3*conv_summary[f'comp_{component_id}_A_R95']:.3f}"
@@ -3521,7 +3778,11 @@ class decompose_emission():
         # ext_conv_summary[f'Snu_ext_total'] = self.SMFR.results_ext_conv_morpho['total_flux_mask'].values[0]
         # ext_conv_summary[f'Snu_ext_total_err'] = self.SMFR.results_ext_conv_morpho['total_flux_error'].values[0]
         ext_conv_summary[f'Snu_ext_total'] = self.SMFR.data_properties['total_flux_mask'].values[0]-self.SMFR.results_compact_conv_morpho['total_flux_mask'].values[0]
-        ext_conv_summary[f'Snu_ext_total_2'] = self.SMFR.results_fit['flux_density_ext']
+        # results_fit['flux_density_ext'] is a one-row pandas Series in mJy
+        # (plot_decomp_results scales radio fluxes by 1000); every other
+        # Snu_* here is a Jy scalar, so store it as a Jy float.
+        ext_conv_summary[f'Snu_ext_total_2'] = float(
+            mlibs.np.asarray(self.SMFR.results_fit['flux_density_ext']).ravel()[0]) / 1000.0
         ext_conv_summary[f'Snu_ext_total_err'] = self.SMFR.data_properties['total_flux_error'].values[0]
         _logging_.logger.info(f"Snu Extended Total = {1000*ext_conv_summary[f'Snu_ext_total']:.2f}" 
                                 f" +/- {1000*ext_conv_summary[f'Snu_ext_total_err']:.2f} mJy")
