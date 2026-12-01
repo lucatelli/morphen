@@ -380,6 +380,22 @@ def compute_petrosian_properties(data_2D, imagename, mask_component=None,
     # plt.show()
     # plt.close()
 
+    # Fail fast: make_catalog does not smooth, so a pixel must exceed the
+    # threshold to be detected. If no pixel exceeds the lowest threshold tried
+    # below (0.1*std), or std itself is unusable, every attempt (including the
+    # npixels-halving loop) is bound to fail -- e.g. a noise-only diffuse map
+    # in a compact-only fit. Raise the same RuntimeError straight away.
+    with np.errstate(invalid='ignore'):
+        _peak_component = np.nanmax(data_component) \
+            if np.any(np.isfinite(data_component)) else np.nan
+    if (not np.isfinite(std)) or (std <= 0) or \
+            (not (_peak_component > 0.1 * std)):
+        raise RuntimeError(
+            "compute_petrosian_properties: no source can be detected (std="
+            f"{std}, peak={_peak_component}; peak <= 0.1*std or std not "
+            "finite/positive). The map is empty or below the noise, e.g. a "
+            "residual-only diffuse map.")
+
     try:
         cat, segm, segm_deblend = make_catalog(image=data_component,
                                                threshold=3 * std,
@@ -404,11 +420,15 @@ def compute_petrosian_properties(data_2D, imagename, mask_component=None,
                                                    vmax=vmax*data_component.max(),
                                                    vmin=vmin * std)
         except:
+            # Same attempts as before (npixels halved down to 1, threshold
+            # 0.1*std), so any map that was measured before gets the same
+            # catalogue. It used to retry npixels=1 forever when even that
+            # failed (e.g. a noise-only diffuse map in a compact-only fit), and
+            # the bare `except` also swallowed Ctrl-C. Now it stops after the
+            # npixels=1 attempt; callers already catch the error and record NaN.
             while True:
-                 npixels = int(npixels/2)
+                 npixels = max(int(npixels/2), 1)
                  print('Reducing npixels to ', npixels)
-                 if npixels <1:
-                     npixels =1
                  try:
                      cat, segm, segm_deblend = make_catalog(image=data_component,
                                                             threshold=0.1 * std,
@@ -421,8 +441,13 @@ def compute_petrosian_properties(data_2D, imagename, mask_component=None,
                                                             vmax=vmax*data_component.max(),
                                                             vmin=vmin * std)
                      break
-                 except:
-                     pass
+                 except Exception as e:
+                     if npixels == 1:
+                         raise RuntimeError(
+                             "compute_petrosian_properties: no source detected "
+                             "even at threshold=0.1*std and npixels=1 (the map is "
+                             "empty or below the noise, e.g. a residual-only "
+                             "diffuse map).") from e
             # cat, segm, segm_deblend = make_catalog(image=data_component,
             #                                        threshold=0.01 * std,
             #                                        deblend=deblend,
