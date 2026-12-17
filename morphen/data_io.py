@@ -1208,6 +1208,119 @@ def conver_str_coords(ra, dec):
     return (ra_deg, dec_deg)
 
 
+def _normalise_sexagesimal(s):
+    """Map typographic sexagesimal symbols (as pasted from papers/emails) onto
+    the plain h/m/s and d/m/s letters astropy understands, e.g.
+    '+69<deg>42<prime>20.29<prime><prime>' -> '+69d42m20.29s', and the
+    superscript h/m/s of RA -> '09h56m31.062s'. The symbols handled are
+    listed, as \\uXXXX escapes, in the replacement table below."""
+    s = str(s).strip()
+    for old, new in (('\u2212', '-'),                         # unicode minus
+                     ('\u2032\u2032', 's'), ('\u2033', 's'),  # double prime
+                     ("''", 's'), ('"', 's'),
+                     ('\u2032', 'm'), ('\u2019', 'm'), ("'", 'm'),  # prime
+                     ('\u25e6', 'd'), ('\u00b0', 'd'), ('\u00ba', 'd'),
+                     ('\u02da', 'd'),                         # degree signs
+                     ('\u02b0', 'h'), ('\u1d50', 'm'), ('\u02e2', 's')):
+        s = s.replace(old, new)
+    return s
+
+
+def radec_to_degrees(ra, dec):
+    """
+    Sky position to decimal degrees (ICRS), accepting the usual notations.
+
+    - A number, or a string that parses as one, is degrees: 149.129425.
+    - Otherwise sexagesimal, after `_normalise_sexagesimal`:
+      RA '09h56m31.062s', '09:56:31.062', '09 56 31.062' (hours) or
+      '149d07m46.0s' (degrees); Dec '+69d42m20.29s', '+69:42:20.29',
+      '+69 42 20.29', or with typographic degree/prime/double-prime
+      symbols (see `_normalise_sexagesimal`).
+
+    Returns
+    -------
+    (ra_deg, dec_deg) : tuple of float
+    """
+    from astropy.coordinates import Angle
+    import astropy.units as u
+
+    def _as_float(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    accepted = ("use degrees (149.129425) or sexagesimal "
+                "('09h56m31.062s' / '09:56:31.062' for RA, "
+                "'+69d42m20.29s' / '+69:42:20.29' for Dec)")
+    ra_f, dec_f = _as_float(ra), _as_float(dec)
+    try:
+        if ra_f is None:
+            ra_s = _normalise_sexagesimal(ra)
+            ra_unit = u.deg if 'd' in ra_s.lower() else u.hourangle
+            ra_f = Angle(ra_s, unit=ra_unit).degree
+        if dec_f is None:
+            dec_f = Angle(_normalise_sexagesimal(dec), unit=u.deg).degree
+    except Exception as e:
+        raise ValueError(f"could not parse RA={ra!r}, Dec={dec!r}: {accepted} ({e})")
+    if not (-90.0 <= dec_f <= 90.0):
+        raise ValueError(f"Dec={dec!r} -> {dec_f} deg is outside [-90, 90]")
+    return (float(ra_f) % 360.0, float(dec_f))
+
+
+def find_residual_counterpart(imagename):
+    """
+    Path of the residual image that pairs with `imagename`, or None.
+
+    Replaces the last 'image' token of the file name (delimited by '-', '_'
+    or '.') with 'residual', which covers the WSClean/CASA products, e.g.
+    '<p>-MFS-image-pb.fits' -> '<p>-MFS-residual-pb.fits',
+    '<p>-MFS-image.fits' -> '<p>-MFS-residual.fits',
+    '<p>-image.cutout.fits' -> '<p>-residual.cutout.fits',
+    '<p>_image.fits' -> '<p>_residual.fits'.
+    Returns None when there is no such token or the file does not exist.
+    """
+    import re
+    base = os.path.basename(imagename)
+    matches = list(re.finditer(r'(?<=[-_.])image(?=[-_.])', base))
+    if not matches:
+        return None
+    m = matches[-1]
+    candidate = os.path.join(os.path.dirname(imagename),
+                             base[:m.start()] + 'residual' + base[m.end():])
+    return candidate if os.path.isfile(candidate) else None
+
+
+def angular_size_to_pixels(size, cell_size):
+    """
+    Size to an integer number of pixels.
+
+    `size` is a number or a string: '128' / '128px' (pixels), '25arcsec' /
+    '25"', '0.5arcmin' / "0.5'", '0.01deg'. `cell_size` is the pixel scale in
+    arcsec/px (as `get_cell_size` returns it); only needed for angular sizes.
+    """
+    import re
+    if isinstance(size, (int, float, np.integer, np.floating)):
+        return int(round(float(size)))
+    s = _normalise_sexagesimal(size).lower().replace(' ', '')
+    # after normalisation: '"' -> 's', "'" -> 'm', degree sign -> 'd'
+    units_arcsec = {None: None, 'px': None, 'pix': None, 'pixel': None,
+                    'pixels': None,
+                    'arcsec': 1.0, 'asec': 1.0, 's': 1.0,
+                    'arcmin': 60.0, 'amin': 60.0, 'm': 60.0,
+                    'deg': 3600.0, 'd': 3600.0}
+    m = re.match(r'^([0-9]*\.?[0-9]+(?:e[+-]?[0-9]+)?)([a-z]+)?$', s)
+    if not m or m.group(2) not in units_arcsec:
+        raise ValueError(f"bad size {size!r}: use pixels (128, 128px) or an angle "
+                         f"(25arcsec, 0.5arcmin, 0.01deg)")
+    value, factor = float(m.group(1)), units_arcsec[m.group(2)]
+    if factor is None:
+        return int(round(value))
+    if not cell_size:
+        raise ValueError(f"size {size!r} is angular but the pixel scale is unknown")
+    return int(round(value * factor / float(cell_size)))
+
+
 
 def calculate_centroid_and_imagesize(coordinates, cellsize):
     """
