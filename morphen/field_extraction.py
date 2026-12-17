@@ -139,7 +139,8 @@ def field_background(data_2D, coverage_mask=None, box_size=None,
                        exclude_percentile=exclude_percentile,
                        sigma_clip=SigmaClip(sigma=sigma_clip_sigma, maxiters=10),
                        bkg_estimator=_bkg_estimator,
-                       bkgrms_estimator=MADStdBackgroundRMS())
+                       **{('bkg_rms_estimator' if _PHOTUTILS_GE_3 else
+                           'bkgrms_estimator'): MADStdBackgroundRMS()})
 
     bkg_image = bkg.background
     bkg_rms = bkg.background_rms
@@ -241,8 +242,8 @@ def build_field_catalogue(cat, cat_parent, parent_labels, wcs,
     """
     n_src = len(cat)
 
-    xc = _safe_values(cat.xcentroid)
-    yc = _safe_values(cat.ycentroid)
+    xc = _safe_values(_cat_xc(cat))
+    yc = _safe_values(_cat_yc(cat))
     sky = cat.sky_centroid
     ra = np.atleast_1d(sky.ra.degree)
     dec = np.atleast_1d(sky.dec.degree)
@@ -251,8 +252,8 @@ def build_field_catalogue(cat, cat_parent, parent_labels, wcs,
     # --- parent quantities, broadcast onto the component rows ---------------
     parent_lookup = {}
     p_labels = np.atleast_1d(cat_parent.labels)
-    p_xc = _safe_values(cat_parent.xcentroid)
-    p_yc = _safe_values(cat_parent.ycentroid)
+    p_xc = _safe_values(_cat_xc(cat_parent))
+    p_yc = _safe_values(_cat_yc(cat_parent))
     p_sky = cat_parent.sky_centroid
     p_ra = np.atleast_1d(p_sky.ra.degree)
     p_dec = np.atleast_1d(p_sky.dec.degree)
@@ -334,17 +335,17 @@ def build_field_catalogue(cat, cat_parent, parent_labels, wcs,
         'dec_parent': dec_parent,
         'peak_flux': peak_flux,
         'segment_flux': _safe_values(cat.segment_flux),
-        'segment_fluxerr': _safe_values(cat.segment_fluxerr),
+        'segment_fluxerr': _safe_values(_pu_attr(cat, 'segment_flux_err', 'segment_fluxerr')),
         'kron_flux': _safe_values(cat.kron_flux),
-        'kron_fluxerr': _safe_values(cat.kron_fluxerr),
+        'kron_fluxerr': _safe_values(_pu_attr(cat, 'kron_flux_err', 'kron_fluxerr')),
         'local_rms': local_rms,
         'snr_peak': snr_peak,
         'area_px': area_px,
         'area_beams': area_px / beam_area_px,
         'equivalent_radius_px': equivalent_radius,
         'equivalent_radius_arcsec': equivalent_radius * cell_size,
-        'semimajor_px': _safe_values(cat.semimajor_sigma),
-        'semiminor_px': _safe_values(cat.semiminor_sigma),
+        'semimajor_px': _safe_values(_pu_attr(cat, 'semimajor_axis', 'semimajor_sigma')),
+        'semiminor_px': _safe_values(_pu_attr(cat, 'semiminor_axis', 'semiminor_sigma')),
         'ellipticity': _safe_values(cat.ellipticity),
         'orientation_deg': _safe_values(cat.orientation),
         'fwhm_px': _safe_values(cat.fwhm),
@@ -533,7 +534,8 @@ def field_source_ext(imagename, residualname=None, residual=None,
     deblend_nthresh, deblend_cont : int, float
         `nlevels` and `contrast` for `photutils.deblend_sources`.
     nproc : int
-        Processes used for deblending. Worth raising for a crowded field.
+        Processes (photutils < 3.1) or threads (`n_threads`, photutils >= 3.1)
+        used for deblending. Worth raising for a crowded field.
     filter_type : str or None
         'conv' convolves with a beam-matched Gaussian before detection (better
         SNR for marginal sources); None detects on the unconvolved image.
@@ -659,13 +661,13 @@ def field_source_ext(imagename, residualname=None, residual=None,
               f'deblend nlevels={deblend_nthresh}, contrast={deblend_cont}')
 
     # --- parent detection ---------------------------------------------------
-    seg_parent = detect_sources(convolved, threshold, npixels=npixels,
+    seg_parent = detect_sources(convolved, threshold, npixels,
                                 mask=coverage_mask, connectivity=connectivity)
 
     empty = ([], np.asarray([], dtype=int), bkg_image, bkg_rms, None, None,
              {'xc': np.asarray([]), 'yc': np.asarray([])}, None, None,
              pd.DataFrame(), wcs)
-    if seg_parent is None or seg_parent.nlabels == 0:
+    if seg_parent is None or _pu_attr(seg_parent, 'n_labels', 'nlabels') == 0:
         print(' -->> WARNING: no sources detected. Try lowering `sigma` or '
               '`minarea_factor`.')
         return empty
@@ -673,24 +675,31 @@ def field_source_ext(imagename, residualname=None, residual=None,
     if reject_edge_sources and edge_margin > 0:
         seg_parent.remove_border_labels(border_width=edge_margin,
                                         partial_overlap=True, relabel=True)
-        if seg_parent.nlabels == 0:
+        if _pu_attr(seg_parent, 'n_labels', 'nlabels') == 0:
             print(' -->> WARNING: all sources removed by `edge_margin`.')
             return empty
 
     if verbose >= 1:
-        print(f'        {seg_parent.nlabels} parent island(s) detected.')
+        print(f'        {_pu_attr(seg_parent, "n_labels", "nlabels")} parent island(s) detected.')
 
     # --- deblending ---------------------------------------------------------
     if deblend and deblend_nthresh > 0:
-        seg_maps = deblend_sources(convolved, seg_parent, npixels=npixels,
-                                   nlevels=deblend_nthresh,
+        # photutils >= 3.1 parallelises with `n_threads`; `nproc` and
+        # `progress_bar` are deprecated there (no effect, removed in 4.0).
+        import inspect as _inspect
+        _par_kw = ({'n_threads': nproc} if 'n_threads' in
+                   _inspect.signature(deblend_sources).parameters else
+                   {'nproc': nproc})
+        seg_maps = deblend_sources(convolved, seg_parent, npixels,
                                    contrast=deblend_cont,
                                    mode='exponential',
                                    connectivity=connectivity,
-                                   relabel=True, nproc=nproc,
-                                   progress_bar=bool(verbose >= 1))
+                                   relabel=True,
+                                   **_deblend_kw(deblend_nthresh,
+                                                 progress_bar=bool(verbose >= 1)),
+                                   **_par_kw)
         if verbose >= 1:
-            print(f'        {seg_maps.nlabels} component(s) after deblending.')
+            print(f'        {_pu_attr(seg_maps, "n_labels", "nlabels")} component(s) after deblending.')
     else:
         seg_maps = seg_parent
 
@@ -705,9 +714,9 @@ def field_source_ext(imagename, residualname=None, residual=None,
     # component -> parent, sampled at each component's peak pixel. The peak is
     # used rather than the centroid because the centroid of a crescent-shaped
     # component can fall outside its own footprint.
-    yidx = np.clip(np.atleast_1d(cat.maxval_yindex).astype(int),
+    yidx = np.clip(np.atleast_1d(_pu_attr(cat, 'max_value_yindex', 'maxval_yindex')).astype(int),
                    0, seg_parent.shape[0] - 1)
-    xidx = np.clip(np.atleast_1d(cat.maxval_xindex).astype(int),
+    xidx = np.clip(np.atleast_1d(_pu_attr(cat, 'max_value_xindex', 'maxval_xindex')).astype(int),
                    0, seg_parent.shape[1] - 1)
     parent_labels = seg_parent.data[yidx, xidx]
 
@@ -1117,8 +1126,8 @@ def field_source_from_catalogue(imagename, catalogue, residualname=None,
         aperture = EllipticalAperture((xc[k], yc[k]), a=a_ap[k], b=b_ap[k],
                                       theta=np.deg2rad(orientation[k]))
         try:
-            sums, errs = aperture.do_photometry(data_sub, error=error_map,
-                                                mask=bad, method='exact')
+            sums, errs = _aperture_sums(aperture, data_sub, error=error_map,
+                                        mask=bad, method='exact')
             ap_flux[k] = float(np.atleast_1d(sums)[0])
             ap_flux_err[k] = float(np.atleast_1d(errs)[0])
         except Exception as error:
@@ -1365,13 +1374,13 @@ def plot_field_detections(imagename, catalogue, segm=None, cat=None,
     segm_show = None
     if segm is not None:
         segm_show = segm.copy()
-        if labels is not None and len(labels) < segm_show.nlabels:
+        if labels is not None and len(labels) < _pu_attr(segm_show, 'n_labels', 'nlabels'):
             segm_show.keep_labels(labels)
 
     cat_show = cat
     if cat is not None and labels is not None and len(labels) < len(cat):
         try:
-            cat_show = cat.get_labels(labels)
+            cat_show = _pu_attr(cat, 'select_labels', 'get_labels')(labels)
         except Exception:
             cat_show = cat
 
@@ -1401,7 +1410,7 @@ def plot_field_detections(imagename, catalogue, segm=None, cat=None,
         ax_segm.imshow(segm_show, origin='lower',
                        cmap=segm_show.make_cmap(seed=cmap_seed),
                        interpolation='nearest')
-        ax_segm.set_title(f'Segmentation image ({segm_show.nlabels} labels)')
+        ax_segm.set_title(f'Segmentation image ({_pu_attr(segm_show, "n_labels", "nlabels")} labels)')
 
     # Kron apertures belong on the data; with no data panel, draw them over the
     # segmentation so the measured extent is still visible against the footprints.

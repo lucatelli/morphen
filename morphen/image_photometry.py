@@ -482,8 +482,8 @@ def compute_petrosian_properties(data_2D, imagename, mask_component=None,
     source_props['q_s'] = 1 - source.ellipticity.value
     source_props['area_s'] = source.area.value
     source_props['Re_s'] = source.equivalent_radius.value
-    source_props['x0c_s'] = source.xcentroid
-    source_props['y0c_s'] = source.ycentroid
+    source_props['x0c_s'] = _cat_xc(source)
+    source_props['y0c_s'] = _cat_yc(source)
 
     if segm_reg == 'deblended':
         segm_mask = segm_deblend
@@ -763,8 +763,8 @@ def compute_petro_source(data_2D, mask_component=None, global_mask=None,
         if sort_key == 'distance':
             # sort by distance to the center if multiple regions found.
             ref_centre = data_component.shape[0] / 2, data_component.shape[1] / 2
-            distances = distances_from_reference(cat.xcentroid, 
-                                                 cat.ycentroid,
+            distances = distances_from_reference(_cat_xc(cat), 
+                                                 _cat_yc(cat),
                                                  ref_centre)
             sorted_idx_list = np.argsort(distances)
         else:
@@ -798,8 +798,8 @@ def compute_petro_source(data_2D, mask_component=None, global_mask=None,
     source_props['c' + ii + '_q'] = 1 - source.ellipticity.value
     source_props['c' + ii + '_area'] = source.area.value
     source_props['c' + ii + '_Re'] = source.equivalent_radius.value
-    source_props['c' + ii + '_x0c'] = source.xcentroid
-    source_props['c' + ii + '_y0c'] = source.ycentroid
+    source_props['c' + ii + '_x0c'] = _cat_xc(source)
+    source_props['c' + ii + '_y0c'] = _cat_yc(source)
     source_props['c' + ii + '_label'] = source.label
 
     # help function to be used if iteration required.
@@ -1065,8 +1065,8 @@ def source_props_old(data_2D, source_props={},sigma_mask = 5,
         source_props['c' + ii + '_q'] = 1 - source.ellipticity.value
         source_props['c' + ii + '_area'] = source.area.value
         source_props['c' + ii + '_Re'] = source.equivalent_radius.value
-        source_props['c' + ii + '_x0c'] = source.xcentroid
-        source_props['c' + ii + '_y0c'] = source.ycentroid
+        source_props['c' + ii + '_x0c'] = _cat_xc(source)
+        source_props['c' + ii + '_y0c'] = _cat_yc(source)
         source_props['c' + ii + '_label'] = source.label
 
         label_source = source.label

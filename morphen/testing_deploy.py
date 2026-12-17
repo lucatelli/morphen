@@ -195,7 +195,7 @@ def improved_background(imagename, method='sep', mask=None, apply_mask=True,
     
     # Create or apply mask
     if mask is None and apply_mask:
-        from photutils import detect_sources
+        from photutils.segmentation import detect_sources
         from astropy.stats import sigma_clipped_stats
         from scipy.ndimage import binary_dilation
         
@@ -207,7 +207,7 @@ def improved_background(imagename, method='sep', mask=None, apply_mask=True,
         threshold = median + (sigma * std)
         
         # Detect sources
-        segm = detect_sources(data_no_nan, threshold, npixels=5)
+        segm = detect_sources(data_no_nan, threshold, 5)
         if segm is not None:
             # Create initial mask
             mask = segm.data > 0
@@ -245,7 +245,7 @@ def improved_background(imagename, method='sep', mask=None, apply_mask=True,
         background_rms = bkg.rms()
         
     elif method == 'photutils':
-        from photutils import Background2D, MedianBackground
+        from photutils.background import Background2D, MedianBackground
         from astropy.stats import SigmaClip
         
         sigma_clip = SigmaClip(sigma=params['sigma'])
